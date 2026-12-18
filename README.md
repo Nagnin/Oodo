@@ -69,3 +69,4 @@ La migration PostgreSQL est lancée automatiquement au démarrage Docker. L'insc
 Les moyens Mobile Money et carte restent des choix enregistrés : aucun paiement réel n'est déclenché tant qu'un prestataire de paiement n'est pas configuré. Les commandes correspondantes restent en attente de paiement.
 # Oodo
 # Oodo
+# Oodo
