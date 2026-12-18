@@ -1,0 +1,650 @@
+import 'dotenv/config';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import cors from 'cors';
+import pg from 'pg';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+
+const app = express();
+const { Pool } = pg;
+const root = path.dirname(fileURLToPath(import.meta.url));
+const frontendRoot = path.resolve(root, '../frontend');
+const port = Number(process.env.PORT || 4173);
+const pool = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL })
+  : null;
+
+app.use(cors({ origin: true, credentials: true }));
+app.use(express.json({ limit: '6mb' }));
+
+function authRequired(req, res, next) {
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Authentification requise' });
+  try {
+    req.user = jwt.verify(header.slice(7), process.env.JWT_SECRET || 'development-secret');
+    next();
+  } catch {
+    res.status(401).json({ error: 'Session invalide ou expirée' });
+  }
+}
+
+function signToken(user) {
+  return jwt.sign(
+    { sub: user.id, role: user.role, phone: user.phone },
+    process.env.JWT_SECRET || 'development-secret',
+    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+  );
+}
+
+async function dbReady() {
+  if (!pool) return false;
+  try {
+    await pool.query('SELECT 1');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+app.get('/api/health', async (_req, res) => {
+  res.json({ status: 'ok', database: await dbReady() ? 'connected' : 'unconfigured' });
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const { name, phone, password, role = 'buyer' } = req.body;
+  if (!name?.trim() || !phone?.trim() || !password) {
+    return res.status(400).json({ error: 'Nom, téléphone et mot de passe requis' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères' });
+  }
+  if (!['buyer', 'vendor'].includes(role)) {
+    return res.status(400).json({ error: 'Rôle invalide' });
+  }
+
+  try {
+    const passwordHash = password ? await bcrypt.hash(password, 12) : null;
+    const result = await pool.query(
+      `INSERT INTO users (name, phone, password_hash, role)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (phone) DO NOTHING
+       RETURNING id, name, phone, role, created_at`,
+      [name.trim(), phone.trim(), passwordHash, role]
+    );
+    if (!result.rows[0]) return res.status(409).json({ error: 'Ce téléphone est déjà utilisé' });
+    const user = result.rows[0];
+    res.status(201).json({ token: signToken(user), user });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Impossible de créer le compte' });
+  }
+});
+
+app.get('/api/auth/me', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const result = await pool.query(
+    'SELECT id, name, phone, role, created_at FROM users WHERE id=$1',
+    [req.user.sub]
+  );
+  if (!result.rows[0]) return res.status(401).json({ error: 'Compte introuvable' });
+  res.json(result.rows[0]);
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const { phone, password } = req.body;
+  if (!phone?.trim() || !password) return res.status(400).json({ error: 'Téléphone et mot de passe requis' });
+
+  const result = await pool.query(
+    'SELECT id, name, phone, role, password_hash, created_at FROM users WHERE phone=$1',
+    [phone.trim()]
+  );
+  const user = result.rows[0];
+  if (!user || !user.password_hash || !(await bcrypt.compare(password, user.password_hash))) {
+    return res.status(401).json({ error: 'Identifiants incorrects' });
+  }
+  const { password_hash, ...safeUser } = user;
+  res.json({ token: signToken(safeUser), user: safeUser });
+});
+
+app.get('/api/products', async (req, res) => {
+  if (!pool) return res.json([]);
+  const { category, search, limit = 40 } = req.query;
+  const values = [];
+  const where = [];
+  if (category) {
+    values.push(category);
+    where.push(`category = $${values.length}`);
+  }
+  if (search) {
+    values.push(`%${String(search)}%`);
+    where.push(`name ILIKE $${values.length}`);
+  }
+  values.push(Math.min(Number(limit) || 40, 100));
+  const sql = `SELECT * FROM products${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT $${values.length}`;
+  const result = await pool.query(sql, values);
+  res.json(result.rows);
+});
+
+app.post('/api/products', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (!['vendor', 'admin'].includes(req.user.role)) return res.status(403).json({ error: 'Accès vendeur requis' });
+  const { id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data } = req.body;
+  if (!id || !name?.trim() || !category || price == null) return res.status(400).json({ error: 'Produit incomplet' });
+  const result = await pool.query(
+    `INSERT INTO products (id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+     ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, subtitle=EXCLUDED.subtitle,
+       category=EXCLUDED.category, price=EXCLUDED.price, old_price=EXCLUDED.old_price,
+       condition=EXCLUDED.condition, city=EXCLUDED.city, stock=EXCLUDED.stock,
+       data=EXCLUDED.data, updated_at=NOW()
+     RETURNING *`,
+    [id, shop_id || null, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', stock || 0, data || {}]
+  );
+  res.status(201).json(result.rows[0]);
+});
+
+async function ownedShopIds(userId) {
+  const result = await pool.query(
+    `SELECT id FROM collection_docs
+     WHERE collection='shops' AND doc->>'owner'=$1`,
+    [userId]
+  );
+  return result.rows.map(row => row.id);
+}
+
+app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
+  const id = String(req.params.id);
+  const doc = req.body;
+  if (!collection || !id) return res.status(400).json({ error: 'Identifiant invalide' });
+  const roles = {
+    buyer: ['sales', 'reviews', 'verifications'],
+    vendor: ['sales', 'shops', 'products', 'payouts', 'campaigns', 'adstats'],
+    admin: ['sales', 'payouts', 'reviews', 'shops', 'products', 'config', 'ledger', 'verifications', 'deliveries', 'campaigns', 'adstats']
+  };
+  if (!roles[req.user.role]?.includes(collection)) {
+    return res.status(403).json({ error: 'Action non autorisée' });
+  }
+  const existing = await pool.query(
+    'SELECT doc FROM collection_docs WHERE collection=$1 AND id=$2',
+    [collection, id]
+  );
+  const oldDoc = existing.rows[0]?.doc;
+  if (collection === 'sales' && !oldDoc && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Les commandes doivent être créées via le parcours de commande' });
+  }
+  if (collection === 'sales' && oldDoc) {
+    const shopIds = req.user.role === 'vendor' ? await ownedShopIds(req.user.sub) : [];
+    if (req.user.role === 'buyer' && oldDoc.buyer !== req.user.sub) {
+      return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
+    }
+    if (req.user.role === 'vendor' && !shopIds.includes(oldDoc.vendor)) {
+      return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
+    }
+  }
+  if (collection === 'shops' && doc.owner !== req.user.sub) {
+    return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+  }
+  if (['products', 'payouts', 'campaigns', 'adstats', 'sales'].includes(collection) && req.user.role !== 'admin') {
+    const shopIds = await ownedShopIds(req.user.sub);
+    if (collection === 'sales' && req.user.role === 'buyer' && doc.buyer !== req.user.sub) {
+      return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
+    }
+    if (collection === 'sales' && req.user.role === 'vendor' && !shopIds.includes(doc.vendor)) {
+      return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
+    }
+    if (collection !== 'sales' && !shopIds.includes(doc.vendor || doc.v)) {
+      return res.status(403).json({ error: 'Cette ressource ne concerne pas votre boutique' });
+    }
+  }
+  if (collection === 'reviews' && doc.buyer !== req.user.sub) {
+    return res.status(403).json({ error: 'Avis non autorisé' });
+  }
+  if (collection === 'reviews' && oldDoc && oldDoc.buyer !== req.user.sub && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Cet avis ne vous appartient pas' });
+  }
+  if (collection === 'verifications') {
+    const order = await pool.query(
+      'SELECT id FROM orders WHERE id=$1 AND buyer_id=$2',
+      [doc.orderId, req.user.sub]
+    );
+    if (!order.rows[0]) return res.status(403).json({ error: 'Vérification non autorisée' });
+  }
+  const result = await pool.query(
+    `INSERT INTO collection_docs (collection, id, doc)
+     VALUES ($1,$2,$3)
+     ON CONFLICT (collection,id) DO UPDATE SET doc=EXCLUDED.doc, updated_at=NOW()
+     RETURNING *`,
+    [collection, id, JSON.stringify(doc)]
+  );
+  res.json(result.rows[0].doc);
+});
+
+app.get('/api/collections/:collection', async (req, res) => {
+  if (!pool) return res.json([]);
+  const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
+  if (['products', 'shops', 'reviews', 'config'].includes(collection)) {
+    const result = await pool.query(
+      'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
+      [collection]
+    );
+    return res.json(result.rows.map(row => row.doc));
+  }
+  if (!req.headers.authorization?.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentification requise' });
+  }
+  try {
+    req.user = jwt.verify(req.headers.authorization.slice(7), process.env.JWT_SECRET || 'development-secret');
+  } catch {
+    return res.status(401).json({ error: 'Session invalide ou expirée' });
+  }
+  let result;
+  if (req.user.role === 'admin') {
+    result = await pool.query(
+      'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
+      [collection]
+    );
+  } else if (collection === 'sales' && req.user.role === 'buyer') {
+    result = await pool.query(
+      `SELECT doc FROM collection_docs WHERE collection=$1 AND doc->>'buyer'=$2 ORDER BY updated_at DESC`,
+      [collection, req.user.sub]
+    );
+  } else if (['sales', 'payouts', 'campaigns', 'adstats', 'deliveries'].includes(collection) && req.user.role === 'vendor') {
+    const shops = await ownedShopIds(req.user.sub);
+    result = await pool.query(
+      `SELECT doc FROM collection_docs
+       WHERE collection=$1 AND doc->>'vendor'=ANY($2::text[])
+       ORDER BY updated_at DESC`,
+      [collection, shops]
+    );
+  } else {
+    return res.status(403).json({ error: 'Accès non autorisé' });
+  }
+  res.json(result.rows.map(row => row.doc));
+});
+
+const PAYMENT_METHODS = ['Orange Money', 'MTN MoMo', 'Moov Money', 'Wave', 'Carte bancaire', 'À la livraison'];
+const DELIVERY_MODES = ['domicile', 'relais', 'retrait'];
+const ABIDJAN = new Set(['Cocody','Yopougon','Marcory','Plateau','Abobo','Koumassi','Treichville','Adjamé','Port-Bouët','Bingerville','Attécoubé','Songon']);
+const INTERIOR = new Set(['Bouaké','Yamoussoukro','San-Pédro','Daloa','Korhogo']);
+const SIZE = {'telephones-accessoires':'small','mode-beaute':'small','sport-loisirs':'medium','enfants-bebes':'medium','informatique-bureautique':'medium','maison-deco':'large','electronique-tv':'large','auto-moto':'large','agroalimentaire':'medium','artisanat':'medium'};
+const VCHK = {'telephones-accessoires':1,'informatique-bureautique':1,'maison-deco':1,'electronique-tv':1,'sport-loisirs':1,'auto-moto':1,'enfants-bebes':1,'mode-beaute':1,'agroalimentaire':1,'artisanat':1};
+const CFG0 = {commissionRate:.10,verifRate:.10,relais:{fee:1000,cost:800},
+  tariffs:{abidjan:{small:[1500,1100],medium:[2500,1900],large:[4500,3500]},interieur:{small:[3500,2800],medium:[5500,4500],large:[9000,7500]}},
+  partners:[{id:'express-ci',n:'Express CI Livraison',active:true,zones:['abidjan','interieur'],factor:1},{id:'abj-moto',n:'Abidjan Moto Express',active:true,zones:['abidjan'],factor:.9}]};
+
+const money = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+const cleanText = (value, max = 120) => String(value || '').trim().slice(0, max);
+const isDeadSale = (status) => status === 'cancelled' || status === 'refunded';
+
+async function loadConfig(client) {
+  const result = await client.query(`SELECT doc FROM collection_docs WHERE collection='config' AND id='main'`);
+  const doc = result.rows[0]?.doc || {};
+  return {
+    ...CFG0,
+    ...doc,
+    relais: { ...CFG0.relais, ...(doc.relais || {}) },
+    tariffs: {
+      abidjan: { ...CFG0.tariffs.abidjan, ...((doc.tariffs || {}).abidjan || {}) },
+      interieur: { ...CFG0.tariffs.interieur, ...((doc.tariffs || {}).interieur || {}) },
+    },
+    partners: Array.isArray(doc.partners) ? doc.partners : CFG0.partners,
+    commissionRate: Number.isFinite(Number(doc.commissionRate)) ? Number(doc.commissionRate) : CFG0.commissionRate,
+    verifRate: Number.isFinite(Number(doc.verifRate)) ? Number(doc.verifRate) : CFG0.verifRate,
+  };
+}
+
+function quoteShip(items, mode, commune, cfg) {
+  if (mode === 'retrait') return { fee: 0, cost: 0, partner: null, zone: '', size: '' };
+  const order = ['small', 'medium', 'large'];
+  const size = items.reduce((m, it) => {
+    const s = SIZE[it.category] || 'medium';
+    return order.indexOf(s) > order.indexOf(m) ? s : m;
+  }, 'small');
+  const zone = INTERIOR.has(commune) ? 'interieur' : 'abidjan';
+  if (mode === 'relais') {
+    const partner = (cfg.partners || []).find(p => p.active) || null;
+    return { fee: money(cfg.relais?.fee || 0), cost: money(cfg.relais?.cost || 0), partner, zone, size };
+  }
+  const t = ((cfg.tariffs || {})[zone] || {})[size] || [0, 0];
+  const partners = (cfg.partners || []).filter(p => p.active && Array.isArray(p.zones) && p.zones.includes(zone)).sort((a, b) => (a.factor || 1) - (b.factor || 1));
+  const partner = partners[0] || null;
+  return { fee: money(t[0] || 0), cost: money((t[1] || 0) * (partner?.factor || 1)), partner, zone, size };
+}
+
+function canVerifyProduct(product) {
+  return product.condition !== 'Neuf' && !!VCHK[product.category];
+}
+
+async function loadProductsForOrder(client, ids) {
+  const map = new Map();
+  const result = await client.query(
+    `SELECT p.id, p.shop_id, p.name, p.subtitle, p.category, p.price, p.condition, p.city, p.stock, p.data,
+            s.name AS shop_name
+     FROM products p
+     LEFT JOIN shops s ON s.id = p.shop_id
+     WHERE p.id = ANY($1::text[])
+     FOR UPDATE OF p`,
+    [ids]
+  );
+  for (const row of result.rows) map.set(row.id, row);
+
+  if (map.size !== ids.length) {
+    const missing = ids.filter(id => !map.has(id));
+    const docs = await client.query(
+      `SELECT id, doc FROM collection_docs WHERE collection='products' AND id = ANY($1::text[]) FOR UPDATE`,
+      [missing]
+    );
+    for (const row of docs.rows) {
+      const d = row.doc || {};
+      const shopId = d.v || d.shop_id || d.vendor || null;
+      let shopName = null;
+      if (shopId) {
+        const shop = await client.query(`SELECT name FROM shops WHERE id=$1 LIMIT 1`, [shopId]);
+        shopName = shop.rows[0]?.name || null;
+        if (!shopName) {
+          const sdoc = await client.query(`SELECT doc FROM collection_docs WHERE collection='shops' AND id=$1 LIMIT 1`, [shopId]);
+          shopName = sdoc.rows[0]?.doc?.n || sdoc.rows[0]?.doc?.name || null;
+        }
+      }
+      map.set(row.id, {
+        id: row.id,
+        shop_id: shopId,
+        name: d.name || d.n || row.id,
+        subtitle: d.sub || d.subtitle || null,
+        category: d.cat || d.category || 'autre',
+        price: Number(d.price),
+        condition: d.cond || d.condition || 'Neuf',
+        city: d.city || 'Abidjan',
+        stock: Number.isFinite(Number(d.stock)) ? Number(d.stock) : 9999,
+        data: d,
+        shop_name: shopName || shopId || 'Boutique',
+      });
+    }
+  }
+  return map;
+}
+
+async function loadSoldQuantities(client, ids) {
+  const result = await client.query(
+    `SELECT item->>'id' AS product_id,
+            COALESCE(SUM(CASE WHEN (item->>'q') ~ '^[0-9]+$' THEN (item->>'q')::int ELSE 0 END), 0) AS sold
+     FROM collection_docs cd,
+          LATERAL jsonb_array_elements(
+            CASE WHEN jsonb_typeof(cd.doc->'items') = 'array' THEN cd.doc->'items' ELSE '[]'::jsonb END
+          ) AS item
+     WHERE cd.collection = 'sales'
+       AND COALESCE(cd.doc->>'status', '') NOT IN ('cancelled', 'refunded')
+       AND item->>'id' = ANY($1::text[])
+     GROUP BY item->>'id'`,
+    [ids]
+  );
+  const sold = new Map();
+  for (const row of result.rows) sold.set(row.product_id, Number(row.sold || 0));
+  return sold;
+}
+
+app.post('/api/orders', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const order = req.body || {};
+  const itemsInput = Array.isArray(order.items) ? order.items : [];
+  const address = order.address && typeof order.address === 'object' ? order.address : null;
+  const paymentMethod = cleanText(order.payment_method, 40);
+  const deliveryMode = cleanText(order.delivery_mode, 40) || 'domicile';
+  const promoCode = cleanText(order.promo_code || order?.data?.promo_code, 40).toUpperCase();
+
+  if (!order.id || !cleanText(order.id, 40) || !itemsInput.length || !address) {
+    return res.status(400).json({ error: 'Commande incomplète' });
+  }
+  if (!PAYMENT_METHODS.includes(paymentMethod)) {
+    return res.status(400).json({ error: 'Moyen de paiement invalide' });
+  }
+  if (!DELIVERY_MODES.includes(deliveryMode)) {
+    return res.status(400).json({ error: 'Mode de livraison invalide' });
+  }
+
+  const commune = cleanText(address.commune, 80);
+  const quartier = cleanText(address.quartier, 120);
+  const tel = cleanText(address.tel || '', 40);
+  const nom = cleanText(address.name || order.buyer_name || '', 120);
+  if (!commune || !quartier || !nom || !tel) {
+    return res.status(400).json({ error: 'Adresse de livraison incomplète' });
+  }
+
+  // Normalise les lignes demandées (source client: id/quantity/option/ver uniquement).
+  const requested = [];
+  for (const raw of itemsInput) {
+    const id = cleanText(raw?.id ?? raw?.product_id, 80);
+    const quantity = Number(raw?.quantity ?? raw?.q ?? 0);
+    const option = cleanText(raw?.option ?? raw?.opt, 80);
+    const ver = !!(raw?.ver ?? raw?.verification);
+    if (!id || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+      return res.status(400).json({ error: 'Articles de commande invalides' });
+    }
+    const key = `${id}__${option}`;
+    const existing = requested.find(line => line.key === key);
+    if (existing) {
+      existing.quantity += quantity;
+      existing.ver = existing.ver || ver;
+    } else {
+      requested.push({ key, id, quantity, option, ver });
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const ids = [...new Set(requested.map(line => line.id))];
+    const products = await loadProductsForOrder(client, ids);
+    const missing = ids.filter(id => !products.has(id));
+    if (missing.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Certains produits sont introuvables ou indisponibles.' });
+    }
+
+    const sold = await loadSoldQuantities(client, ids);
+    for (const line of requested) {
+      const product = products.get(line.id);
+      const available = Math.max(0, Number(product.stock || 0) - Number(sold.get(line.id) || 0));
+      if (line.quantity > available) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: `Stock insuffisant pour ${product.name}.` });
+      }
+    }
+
+    const cfg = await loadConfig(client);
+    const groups = new Map();
+    for (const line of requested) {
+      const product = products.get(line.id);
+      const vendor = product.shop_id || 'unknown';
+      if (!groups.has(vendor)) groups.set(vendor, []);
+      groups.get(vendor).push({ line, product });
+    }
+
+    const oid = cleanText(order.id, 40);
+    const now = Date.now();
+    const cashOnDelivery = paymentMethod === 'À la livraison';
+    const initialStatus = cashOnDelivery ? 'preparing' : 'pending';
+    const initialEscrow = cashOnDelivery ? 'cod' : 'none';
+
+    const lines = [];
+    const sales = [];
+    const verifications = [];
+    let subtotal = 0;
+    let discount = 0;
+    let shipping = 0;
+    let verificationFee = 0;
+
+    for (const [vendor, group] of groups.entries()) {
+      const quote = quoteShip(group.map(g => g.product), deliveryMode, commune, cfg);
+      const groupSub = money(group.reduce((sum, g) => sum + Number(g.product.price) * g.line.quantity, 0));
+      const groupDiscount = promoCode === 'OODO10' ? Math.round(groupSub * 0.1) : 0;
+      const groupVerFee = money(group.reduce((sum, g) => {
+        return sum + (g.line.ver && canVerifyProduct(g.product) ? Math.round(Number(g.product.price) * g.line.quantity * Number(cfg.verifRate || 0)) : 0);
+      }, 0));
+      const commission = Math.round(groupSub * Number(cfg.commissionRate || 0));
+      const vendorName = group[0].product.shop_name || vendor;
+      const items = group.map(({ line, product }) => {
+        const verEligible = line.ver && canVerifyProduct(product);
+        const item = {
+          id: product.id,
+          name: [product.name, product.subtitle].filter(Boolean).join(' '),
+          q: line.quantity,
+          price: money(product.price),
+          opt: line.option || '',
+          cat: product.category,
+          ver: !!verEligible,
+        };
+        lines.push({
+          id: product.id,
+          name: item.name,
+          quantity: line.quantity,
+          price: item.price,
+          option: line.option || '',
+        });
+        if (verEligible) {
+          verifications.push({
+            id: `${oid}-${vendor}-${product.id}-${line.option || 'std'}`,
+            saleId: `${oid}-${vendor}`,
+            orderId: oid,
+            product: product.id,
+            name: item.name,
+            cat: product.category,
+            price: money(Number(product.price) * line.quantity),
+            fee: Math.round(Number(product.price) * line.quantity * Number(cfg.verifRate || 0)),
+            status: 'requested',
+            createdAt: now,
+          });
+        }
+        return item;
+      });
+
+      subtotal += groupSub;
+      discount += groupDiscount;
+      shipping += money(quote.fee || 0);
+      verificationFee += groupVerFee;
+
+      sales.push({
+        id: `${oid}-${vendor}`,
+        orderId: oid,
+        buyer: req.user.sub,
+        buyerFirst: nom.split(' ')[0] || nom,
+        commune,
+        cat: group[0].product.category,
+        vendor,
+        vendorName,
+        items,
+        sub: groupSub,
+        ship: money(quote.fee || 0),
+        shipCost: money(quote.cost || 0),
+        verFee: groupVerFee,
+        discount: groupDiscount,
+        total: money(groupSub - groupDiscount + money(quote.fee || 0) + groupVerFee),
+        rate: Number(cfg.commissionRate || 0),
+        commission,
+        payout: money(groupSub - commission),
+        pay: paymentMethod,
+        mode: deliveryMode,
+        status: initialStatus,
+        escrow: initialEscrow,
+        createdAt: now,
+        hist: [{ s: initialStatus, e: initialEscrow, t: now, by: 'Acheteur' }],
+      });
+    }
+
+    const total = money(subtotal - discount + shipping + verificationFee);
+    if (cashOnDelivery && total > 100000) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Le paiement à la livraison est limité à 100 000 FCFA' });
+    }
+
+    const orderData = { sales, verifications, promo_code: promoCode === 'OODO10' ? 'OODO10' : null };
+    const result = await client.query(
+      `INSERT INTO orders
+        (id,buyer_id,buyer_name,payment_method,delivery_mode,address,subtotal,discount,shipping,verification_fee,total,status,escrow_status,items,data)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       ON CONFLICT (id) DO NOTHING
+       RETURNING *`,
+      [oid, req.user.sub, nom, paymentMethod,
+       deliveryMode, JSON.stringify({ name: nom, tel, commune, quartier, details: cleanText(address.details || address.prec || '', 240) }),
+       money(subtotal), money(discount), money(shipping), money(verificationFee), money(total),
+       initialStatus, initialEscrow, JSON.stringify(lines), JSON.stringify(orderData)]
+    );
+    if (!result.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ce numéro de commande est déjà utilisé' });
+    }
+    for (const sale of sales) {
+      await client.query(
+        `INSERT INTO collection_docs (collection,id,doc)
+         VALUES ('sales',$1,$2)
+         ON CONFLICT (collection,id) DO NOTHING`,
+        [sale.id, sale]
+      );
+    }
+    for (const ver of verifications) {
+      await client.query(
+        `INSERT INTO collection_docs (collection,id,doc)
+         VALUES ('verifications',$1,$2)
+         ON CONFLICT (collection,id) DO NOTHING`,
+        [ver.id, ver]
+      );
+    }
+    await client.query('COMMIT');
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error(error);
+    res.status(500).json({ error: 'Impossible d’enregistrer la commande' });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/orders', authRequired, async (req, res) => {
+  if (!pool) return res.json([]);
+  const result = req.user.role === 'admin'
+    ? await pool.query('SELECT * FROM orders ORDER BY created_at DESC')
+    : await pool.query('SELECT * FROM orders WHERE buyer_id=$1 ORDER BY created_at DESC', [req.user.sub]);
+  res.json(result.rows);
+});
+
+app.get('/api/carts/me', authRequired, async (req, res) => {
+  if (!pool) return res.json({ items: [] });
+  const result = await pool.query('SELECT items FROM carts WHERE user_id=$1', [req.user.sub]);
+  res.json({ items: result.rows[0]?.items || [] });
+});
+
+app.put('/api/carts/me', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (!Array.isArray(req.body.items)) return res.status(400).json({ error: 'items doit être un tableau' });
+  await pool.query(
+    `INSERT INTO carts (user_id, items) VALUES ($1,$2)
+     ON CONFLICT (user_id) DO UPDATE SET items=EXCLUDED.items, updated_at=NOW()`,
+    [req.user.sub, JSON.stringify(req.body.items)]
+  );
+  res.json({ items: req.body.items });
+});
+
+app.use(express.static(frontendRoot));
+
+app.use((req, res) => {
+  if (req.method === 'GET' && req.accepts('html')) {
+    res.sendFile(path.join(frontendRoot, 'index.html'), error => {
+      if (error) res.status(404).json({ error: 'Frontend non configure' });
+    });
+  } else {
+    res.status(404).json({ error: 'Route introuvable' });
+  }
+});
+
+app.listen(port, '0.0.0.0', () => {
+  console.log(`Oodo backend listening on http://0.0.0.0:${port}`);
+});

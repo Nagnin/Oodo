@@ -1,0 +1,12 @@
+{
+  "name": "oodo",
+  "private": true,
+  "workspaces": [
+    "backend"
+  ],
+  "scripts": {
+    "start": "npm run start --workspace=backend",
+    "dev": "npm run dev --workspace=backend",
+    "db:migrate": "npm run db:migrate --workspace=backend"
+  }
+}
