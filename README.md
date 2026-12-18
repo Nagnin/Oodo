@@ -70,3 +70,4 @@ Les moyens Mobile Money et carte restent des choix enregistrés : aucun paiement
 # Oodo
 # Oodo
 # Oodo
+# Oodo
