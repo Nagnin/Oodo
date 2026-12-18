@@ -67,3 +67,4 @@ Le frontend et le backend sont servis ensemble par le conteneur `app`. PostgreSQ
 La migration PostgreSQL est lancée automatiquement au démarrage Docker. L'inscription et la connexion utilisent désormais le téléphone et un mot de passe (8 caractères minimum). Les commandes sont enregistrées dans PostgreSQL et associées au compte connecté.
 
 Les moyens Mobile Money et carte restent des choix enregistrés : aucun paiement réel n'est déclenché tant qu'un prestataire de paiement n'est pas configuré. Les commandes correspondantes restent en attente de paiement.
+# Oodo
