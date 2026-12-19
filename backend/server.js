@@ -641,6 +641,84 @@ app.put('/api/collections/:collection/:id', authRequired, mutationLimiter, async
     await auditLog(req.user.sub, 'collection_upsert', collection, id, req);
   });
 
+/* -------------------- Suppression, statut et image de produit -------------------- */
+
+app.delete('/api/collections/products/:id', authRequired, mutationLimiter, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'vendor' && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Accès vendeur requis' });
+  }
+  const id = String(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Identifiant de produit requis' });
+  const product = await pool.query('SELECT shop_id FROM products WHERE id=$1', [id]);
+  if (!product.rows[0]) return res.status(404).json({ error: 'Produit introuvable' });
+  const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [product.rows[0].shop_id]);
+  if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+    return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+  }
+  await pool.query('DELETE FROM products WHERE id=$1', [id]);
+  await auditLog(req.user.sub, 'product_delete', 'products', id, req);
+  res.status(204).send();
+});
+
+app.put('/api/collections/products/:id/status', authRequired, mutationLimiter, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'vendor' && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Accès vendeur requis' });
+  }
+  const id = String(req.params.id);
+  const { status } = req.body || {};
+  if (!id || !status) return res.status(400).json({ error: 'Identifiant et statut requis' });
+  if (!['active', 'inactive'].includes(status)) {
+    return res.status(400).json({ error: 'Statut invalide (active ou inactive)' });
+  }
+  const product = await pool.query('SELECT shop_id FROM products WHERE id=$1', [id]);
+  if (!product.rows[0]) return res.status(404).json({ error: 'Produit introuvable' });
+  const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [product.rows[0].shop_id]);
+  if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+    return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+  }
+  const result = await pool.query(
+    'UPDATE products SET status=$1, updated_at=NOW() WHERE id=$2 RETURNING *',
+    [status, id]
+  );
+  await auditLog(req.user.sub, 'product_status', 'products', id, req);
+  res.json(result.rows[0]);
+});
+
+app.put('/api/products/:id/image', authRequired, mutationLimiter, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'vendor' && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Accès vendeur requis' });
+  }
+  const id = String(req.params.id);
+  const { image } = req.body || {};
+  if (!id) return res.status(400).json({ error: 'Identifiant de produit requis' });
+  if (!image) return res.status(400).json({ error: 'Image requise' });
+  const match = String(image).match(/^data:(image\/(png|jpeg|jpg|webp|gif));base64,([a-zA-Z0-9+/]+={0,2})$/);
+  if (!match) {
+    return res.status(400).json({ error: 'Format d\'image invalide (data URL base64 attendu)' });
+  }
+  const base64 = match[2];
+  if (Buffer.from(base64, 'base64').length > 2 * 1024 * 1024) {
+    return res.status(400).json({ error: 'Image trop lourde (2 Mo max)' });
+  }
+  const product = await pool.query('SELECT shop_id FROM products WHERE id=$1', [id]);
+  if (!product.rows[0]) return res.status(404).json({ error: 'Produit introuvable' });
+  const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [product.rows[0].shop_id]);
+  if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+    return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+  }
+  const doc = await pool.query('SELECT data FROM products WHERE id=$1', [id]);
+  const currentData = doc.rows[0]?.data || {};
+  const result = await pool.query(
+    'UPDATE products SET data=$1, updated_at=NOW() WHERE id=$2 RETURNING *',
+    [{ ...currentData, image }, id]
+  );
+  await auditLog(req.user.sub, 'product_image', 'products', id, req);
+  res.json(result.rows[0]);
+});
+
 app.get('/api/collections/:collection', async (req, res) => {
   if (!pool) return res.json([]);
   const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
