@@ -62,6 +62,83 @@ function validateJwtConfig() {
 
 validateJwtConfig();
 
+/* -------------------- Whitelists de mise à jour par collection -------------------- */
+// Rôles autorisés à modifier chaque collection via la route générique
+const COLLECTION_ROLES = {
+  sales: ['vendor', 'admin'],
+  shops: ['vendor', 'admin'],
+  products: ['vendor', 'admin'],
+  payouts: ['vendor', 'admin'],
+  campaigns: ['vendor', 'admin'],
+  adstats: ['admin'],
+  reviews: ['buyer', 'vendor', 'admin'],
+  config: ['admin'],
+  ledger: ['admin'],
+  deliveries: ['vendor', 'admin'],
+};
+
+// Champs modifiables par collection (liste blanche). Aucun autre champ n'est accepté.
+const COLLECTION_FIELDS = {
+  sales: ['status', 'escrow_status'],
+  shops: ['name', 'description', 'city', 'is_pro', 'data'],
+  products: ['name', 'subtitle', 'category', 'price', 'old_price', 'condition', 'city', 'stock', 'data'],
+  payouts: ['status'],
+  campaigns: ['status'],
+  adstats: [],
+  reviews: ['rating', 'text'],
+  config: ['commissionRate', 'verifRate', 'ads', 'relais', 'incidentCost', 'tariffs', 'partners'],
+  ledger: [],
+  deliveries: ['status', 'partnerName', 'partner', 'zone', 'size', 'fee', 'cost', 'attempts', 'incidents', 'history'],
+};
+
+// Transitions de statut autorisées pour la collection 'sales'
+const SALES_STATUS_TRANSITIONS = {
+  pending: ['paid', 'cancelled'],
+  paid: ['preparing', 'cancelled', 'refunded'],
+  preparing: ['shipped', 'cancelled', 'refunded'],
+  shipped: ['delivered', 'dispute', 'cancelled', 'refunded'],
+  delivered: [],
+  dispute: ['refunded', 'released', 'cancelled'],
+  cancelled: [],
+  refunded: [],
+  released: [],
+};
+
+// Transitions de statut pour la collection 'deliveries'
+const DELIVERY_STATUS_TRANSITIONS = {
+  'en transit': ['livrée', 'échec'],
+  échec: ['en transit', 'retour au vendeur'],
+  'retour au vendeur': [],
+  livrée: [],
+};
+
+function validateCollectionUpdate(collection, role, doc) {
+  const errors = [];
+  const allowedRoles = COLLECTION_ROLES[collection];
+  if (!allowedRoles) {
+    errors.push("Collection '" + collection + "' non supportée");
+    return errors;
+  }
+  if (!allowedRoles.includes(role)) {
+    errors.push("Rôle '" + role + "' non autorisé sur '" + collection + "'");
+    return errors;
+  }
+  const allowedFields = COLLECTION_FIELDS[collection] || [];
+  const providedFields = Object.keys(doc || {});
+  for (const field of providedFields) {
+    if (!allowedFields.includes(field)) {
+      errors.push("Champ '" + field + "' non autorisé sur '" + collection + "'");
+    }
+  }
+  if (collection === 'sales' && doc.status) {
+    const allTargets = new Set(Object.values(SALES_STATUS_TRANSITIONS).flat());
+    if (!allTargets.has(doc.status)) {
+      errors.push("Statut '" + doc.status + "' non autorisé pour les ventes");
+    }
+  }
+  return errors;
+}
+
 async function auditLog(userId, action, resource, resourceId, req) {
   if (!pool) return;
   try {
@@ -573,6 +650,10 @@ app.put('/api/collections/:collection/:id', authRequired, mutationLimiter, async
   if (!roles[req.user.role]?.includes(collection)) {
     return res.status(403).json({ error: 'Action non autorisée' });
   }
+  const collErrors = validateCollectionUpdate(collection, req.user.role, doc);
+  if (collErrors.length > 0) {
+    return res.status(400).json({ error: collErrors.join(', ') });
+  }
   const existing = await pool.query(
     'SELECT doc FROM collection_docs WHERE collection=$1 AND id=$2',
     [collection, id]
@@ -717,6 +798,107 @@ app.put('/api/products/:id/image', authRequired, mutationLimiter, async (req, re
   );
   await auditLog(req.user.sub, 'product_image', 'products', id, req);
   res.json(result.rows[0]);
+});
+
+/* -------------------- Routes métier spécialisées (whitelist) -------------------- */
+
+app.put('/api/products/:id', authRequired, mutationLimiter, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'vendor' && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Accès vendeur requis' });
+  }
+  const id = String(req.params.id);
+  const { status, ...fields } = req.body || {};
+  if (!id) return res.status(400).json({ error: 'Identifiant de produit requis' });
+  const errors = validateCollectionUpdate('products', req.user.role, fields);
+  if (errors.length > 0) return res.status(400).json({ error: errors.join(', ') });
+  const product = await pool.query('SELECT shop_id FROM products WHERE id=$1', [id]);
+  if (!product.rows[0]) return res.status(404).json({ error: 'Produit introuvable' });
+  const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [product.rows[0].shop_id]);
+  if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+    return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+  }
+  const set = [];
+  const values = [];
+  let i = 1;
+  for (const [k, v] of Object.entries(fields)) {
+    set.push(k + ' = $' + i++);
+    values.push(v);
+  }
+  set.push('updated_at = NOW()');
+  values.push(id);
+  const result = await pool.query(
+    'UPDATE products SET ' + set.join(', ') + ' WHERE id = $' + i + ' RETURNING *',
+    values
+  );
+  await auditLog(req.user.sub, 'product_update', 'products', id, req);
+  res.json(result.rows[0]);
+});
+
+app.put('/api/shops/:id', authRequired, mutationLimiter, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'vendor' && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Accès vendeur requis' });
+  }
+  const id = String(req.params.id);
+  const { status, ...fields } = req.body || {};
+  if (!id) return res.status(400).json({ error: 'Identifiant de boutique requis' });
+  const errors = validateCollectionUpdate('shops', req.user.role, fields);
+  if (errors.length > 0) return res.status(400).json({ error: errors.join(', ') });
+  const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [id]);
+  if (!shop.rows[0]) return res.status(404).json({ error: 'Boutique introuvable' });
+  if (shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+    return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+  }
+  const set = [];
+  const values = [];
+  let i = 1;
+  for (const [k, v] of Object.entries(fields)) {
+    set.push(k + ' = $' + i++);
+    values.push(v);
+  }
+  set.push('updated_at = NOW()');
+  values.push(id);
+  const result = await pool.query(
+    'UPDATE shops SET ' + set.join(', ') + ' WHERE id = $' + i + ' RETURNING *',
+    values
+  );
+  await auditLog(req.user.sub, 'shop_update', 'shops', id, req);
+  res.json(result.rows[0]);
+});
+
+app.put('/api/collections/sales/:id', authRequired, mutationLimiter, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'vendor' && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Accès vendeur requis' });
+  }
+  const id = String(req.params.id);
+  const { status, escrow_status, ...otherFields } = req.body || {};
+  if (!id) return res.status(400).json({ error: 'Identifiant de vente requis' });
+  const errors = validateCollectionUpdate('sales', req.user.role, { status, escrow_status });
+  if (errors.length > 0) return res.status(400).json({ error: errors.join(', ') });
+  const sale = await pool.query("SELECT doc FROM collection_docs WHERE collection='sales' AND id=$1", [id]);
+  if (!sale.rows[0]) return res.status(404).json({ error: 'Vente introuvable' });
+  const doc = sale.rows[0].doc || {};
+  const shopIds = req.user.role === 'vendor' ? await ownedShopIds(req.user.sub) : [];
+  if (req.user.role === 'vendor' && !shopIds.includes(doc.vendor)) {
+    return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
+  }
+  if (status && doc.status) {
+    const allowed = SALES_STATUS_TRANSITIONS[doc.status] || [];
+    if (!allowed.includes(status)) {
+      return res.status(403).json({ error: 'Transition de statut interdite: ' + doc.status + ' -> ' + status });
+    }
+  }
+  const newDoc = { ...doc };
+  if (status !== undefined) newDoc.status = status;
+  if (escrow_status !== undefined) newDoc.escrow_status = escrow_status;
+  const result = await pool.query(
+    "UPDATE collection_docs SET doc=$1, updated_at=NOW() WHERE collection='sales' AND id=$2 RETURNING *",
+    [JSON.stringify(newDoc), id]
+  );
+  await auditLog(req.user.sub, 'sale_update', 'sales', id, req);
+  res.json(result.rows[0].doc);
 });
 
 app.get('/api/collections/:collection', async (req, res) => {
