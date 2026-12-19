@@ -135,6 +135,8 @@ Index sur `user_id`, `created_at` et `action` pour les requêtes d’audit.
 
 - SGBD : PostgreSQL 16.
 - Extensions : `pgcrypto` (génération d’UUID).
+- PostgreSQL est uniquement sur un réseau Docker interne et n’expose aucun port en production.
+- Le rôle de migration possède le schéma; le rôle applicatif a uniquement les droits DML nécessaires.
 - Toutes les tables utilisent des requêtes paramétrées.
 - Index créés sur les colonnes fréquemment interrogées (`owner_id`, `buyer_id`, `category`, `expires_at`, etc.).
 
@@ -143,9 +145,10 @@ Index sur `user_id`, `created_at` et `action` pour les requêtes d’audit.
 ### Variables obligatoires
 | Variable | Description | Contrainte production |
 |----------|-------------|----------------------|
-| `JWT_SECRET` | Secret de signature des access tokens | ≥ 32 caractères, non connu par défaut |
-| `JWT_REFRESH_SECRET` | Secret de signature des refresh tokens | ≥ 32 caractères, non connu par défaut |
-| `DATABASE_URL` | Chaîne de connexion PostgreSQL | Obligatoire |
+| `JWT_SECRET` / `JWT_SECRET_FILE` | Secret de signature des access tokens | ≥ 32 caractères, unique, non connu par défaut |
+| `JWT_REFRESH_SECRET` / `JWT_REFRESH_SECRET_FILE` | Secret de signature des refresh tokens | ≥ 32 caractères, distinct du secret access |
+| `DATABASE_URL` | Chaîne de connexion locale PostgreSQL (développement) | Obligatoire en développement |
+| `PGHOST`, `PGDATABASE`, `PGUSER`, `PGPASSWORD_FILE` | Connexion PostgreSQL via réseau Docker et secret monté | Obligatoires dans Docker |
 | `CORS_ORIGIN` | Origines autorisées (séparées par des virgules) | Doit être défini, ne doit pas être `*` |
 | `NODE_ENV` | Environnement d’exécution | `production` |
 

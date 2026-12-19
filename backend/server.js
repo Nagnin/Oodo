@@ -9,6 +9,13 @@ import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
+import {
+  availableStock,
+  isValidStock,
+  parseLegacyStock,
+  reservationActionForSaleStatus,
+  sumRequestedByProduct,
+} from './inventory.js';
 
 const app = express();
 app.set('trust proxy', true);
@@ -16,17 +23,36 @@ const { Pool } = pg;
 const root = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(root, '../frontend');
 const port = Number(process.env.PORT || 4173);
-const pool = process.env.DATABASE_URL
+
+async function readSecret(name) {
+  const file = process.env[`${name}_FILE`];
+  if (file) return (await fs.readFile(file, 'utf8')).trim();
+  return process.env[name];
+}
+
+const databaseConfig = process.env.DATABASE_URL
+  ? { connectionString: process.env.DATABASE_URL }
+  : process.env.PGHOST
+    ? {
+        host: process.env.PGHOST,
+        port: Number(process.env.PGPORT || 5432),
+        database: process.env.PGDATABASE,
+        user: process.env.PGUSER,
+        password: await readSecret('PGPASSWORD'),
+      }
+    : null;
+const pool = databaseConfig
   ? new Pool({
-      connectionString: process.env.DATABASE_URL,
-      connectionTimeoutMillis: 10000,
+      ...databaseConfig,
+      connectionTimeoutMillis: 5000,
       idleTimeoutMillis: 30000,
+      max: 10,
     })
   : null;
 
 /* -------------------- Configuration JWT obligatoire -------------------- */
-const JWT_SECRET = process.env.JWT_SECRET;
-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || JWT_SECRET;
+const JWT_SECRET = await readSecret('JWT_SECRET');
+const JWT_REFRESH_SECRET = await readSecret('JWT_REFRESH_SECRET');
 const ALGORITHM = 'HS256';
 const ISSUER = 'oodo';
 const AUDIENCE = 'oodo-api';
@@ -42,15 +68,23 @@ const FORBIDDEN_SECRETS = new Set([
 
 function validateJwtConfig() {
   const errors = [];
-  if (!JWT_SECRET || JWT_SECRET.trim().length === 0) {
-    errors.push('JWT_SECRET is required but is not defined');
-  } else {
-    if (FORBIDDEN_SECRETS.has(JWT_SECRET.trim())) {
-      errors.push('JWT_SECRET must not be a known default/weak value');
+  for (const [name, secret] of [
+    ['JWT_SECRET', JWT_SECRET],
+    ['JWT_REFRESH_SECRET', JWT_REFRESH_SECRET],
+  ]) {
+    if (!secret || secret.trim().length === 0) {
+      errors.push(`${name} is required but is not defined`);
+    } else {
+      if (FORBIDDEN_SECRETS.has(secret.trim())) {
+        errors.push(`${name} must not be a known default/weak value`);
+      }
+      if (secret.trim().length < MIN_SECRET_LENGTH) {
+        errors.push(`${name} is too weak: must be at least ${MIN_SECRET_LENGTH} characters`);
+      }
     }
-    if (JWT_SECRET.trim().length < MIN_SECRET_LENGTH) {
-      errors.push(`JWT_SECRET is too weak: must be at least ${MIN_SECRET_LENGTH} characters`);
-    }
+  }
+  if (JWT_SECRET && JWT_SECRET === JWT_REFRESH_SECRET) {
+    errors.push('JWT_SECRET and JWT_REFRESH_SECRET must be different');
   }
   if (process.env.NODE_ENV === 'production' && errors.length > 0) {
     console.error('[FATAL] Invalid JWT configuration:');
@@ -103,6 +137,7 @@ const SALES_STATUS_TRANSITIONS = {
   refunded: [],
   released: [],
 };
+const STOCK_RESERVATION_TTL_MINUTES = 15;
 
 // Transitions de statut pour la collection 'deliveries'
 const DELIVERY_STATUS_TRANSITIONS = {
@@ -136,13 +171,16 @@ function validateCollectionUpdate(collection, role, doc) {
       errors.push("Statut '" + doc.status + "' non autorisé pour les ventes");
     }
   }
+  if (collection === 'products' && Object.hasOwn(doc || {}, 'stock') && !isValidStock(doc.stock)) {
+    errors.push('Le stock doit être un entier positif ou nul');
+  }
   return errors;
 }
 
 /* -------------------- Filtrage des collections publiques -------------------- */
 // Champs exposés publiquement par collection (tout le reste est masqué)
 const PUBLIC_FIELDS = {
-  products: ['id', 'name', 'subtitle', 'category', 'price', 'old_price', 'condition', 'city', 'stock', 'data'],
+  products: ['id', 'shop_id', 'name', 'subtitle', 'category', 'price', 'old_price', 'condition', 'city', 'stock', 'reserved_stock', 'available_stock', 'data'],
   shops: ['id', 'name', 'city', 'is_pro', 'description'],
   reviews: ['rating', 'text', 'created_at'],
 };
@@ -462,13 +500,18 @@ async function dbReady() {
   try {
     await pool.query('SELECT 1');
     return true;
-  } catch {
+  } catch (error) {
+    console.error('[health] Database check failed:', error.message);
     return false;
   }
 }
 
 app.get('/api/health', async (_req, res) => {
-  res.json({ status: 'ok', database: await dbReady() ? 'connected' : 'unconfigured' });
+  const ready = await dbReady();
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ok' : 'unavailable',
+    database: ready ? 'connected' : 'unavailable',
+  });
 });
 
 app.post('/api/auth/register', authLimiter, async (req, res) => {
@@ -594,11 +637,42 @@ app.post('/api/auth/refresh', mutationLimiter, async (req, res) => {
   res.json({ token: accessToken, refreshToken: newRefreshToken });
 });
 
+async function ensureOwnedShop(client, shopId, userId) {
+  const typedShop = await client.query('SELECT owner_id FROM shops WHERE id=$1 FOR UPDATE', [shopId]);
+  if (typedShop.rows[0]) {
+    return String(typedShop.rows[0].owner_id) === String(userId);
+  }
+
+  const legacyShop = await client.query(
+    "SELECT doc FROM collection_docs WHERE collection='shops' AND id=$1 FOR UPDATE",
+    [shopId]
+  );
+  const doc = legacyShop.rows[0]?.doc;
+  if (!doc || String(doc.owner) !== String(userId)) return false;
+
+  await client.query(
+    `INSERT INTO shops (id,owner_id,name,description,city,is_pro,data)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      shopId,
+      userId,
+      doc.name || doc.n || shopId,
+      doc.description || doc.about || null,
+      doc.city || null,
+      Boolean(doc.is_pro ?? doc.pro),
+      doc.data && typeof doc.data === 'object' ? doc.data : {},
+    ]
+  );
+  const savedShop = await client.query('SELECT owner_id FROM shops WHERE id=$1', [shopId]);
+  return String(savedShop.rows[0]?.owner_id) === String(userId);
+}
+
 app.get('/api/products', async (req, res) => {
   if (!pool) return res.json([]);
   const { category, search, limit = 40 } = req.query;
   const values = [];
-  const where = [];
+  const where = ["status='active'"];
   if (category) {
     values.push(category);
     where.push(`category = $${values.length}`);
@@ -610,61 +684,367 @@ app.get('/api/products', async (req, res) => {
   values.push(Math.min(Number(limit) || 40, 100));
   const sql = `SELECT * FROM products${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT $${values.length}`;
   const result = await pool.query(sql, values);
-  res.json(result.rows.map(row => sanitizePublicDocument('products', row)));
+  const inventory = await loadInventoryQuantities(pool, result.rows.map(row => row.id));
+  res.json(result.rows.map(row => {
+    const quantities = inventory.get(row.id) || { reserved: 0, occupied: 0 };
+    return {
+      ...sanitizePublicDocument('products', row),
+      reserved_stock: quantities.reserved,
+      available_stock: availableStock(row.stock, quantities.occupied),
+    };
+  }));
 });
 
 app.post('/api/products', authRequired, requireRole('vendor', 'admin'), mutationLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
-  const { id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data } = req.body;
-  if (!name?.trim() || !category || price == null) return res.status(400).json({ error: 'Produit incomplet' });
+  const { id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data } = req.body || {};
+  if (typeof name !== 'string' || !name.trim() || !category || price == null) {
+    return res.status(400).json({ error: 'Produit incomplet' });
+  }
+  if (!isValidStock(stock)) {
+    return res.status(400).json({ error: 'Le stock doit être un entier positif ou nul' });
+  }
 
   // Déterminer le shop cible et vérifier qu'il appartient à l'utilisateur connecté
   let targetShopId = shop_id || null;
   if (!targetShopId) {
-    const shops = await pool.query("SELECT id FROM shops WHERE owner_id=$1 LIMIT 1", [req.user.sub]);
+    const shops = await pool.query(
+      `SELECT id FROM shops WHERE owner_id::text=$1
+       UNION
+       SELECT id FROM collection_docs WHERE collection='shops' AND doc->>'owner'=$1
+       LIMIT 1`,
+      [req.user.sub]
+    );
     if (!shops.rows[0]) return res.status(400).json({ error: "Aucune boutique associée à votre compte" });
     targetShopId = shops.rows[0].id;
-  } else {
-    const shop = await pool.query("SELECT owner_id FROM shops WHERE id=$1", [targetShopId]);
-    if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
-      return res.status(403).json({ error: "Cette boutique ne vous appartient pas" });
-    }
+  }
+  targetShopId = String(targetShopId);
+
+  const productId = id ? String(id) : crypto.randomUUID();
+  if (!productId || productId.length > 80) {
+    return res.status(400).json({ error: 'Identifiant de produit invalide' });
   }
 
-  let productId = id;
-  if (productId) {
-    const existing = await pool.query("SELECT shop_id FROM products WHERE id=$1", [productId]);
+  const client = await pool.connect();
+  let inTransaction = false;
+  try {
+    await client.query('BEGIN');
+    inTransaction = true;
+    if (!(await ensureOwnedShop(client, targetShopId, req.user.sub))) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+    }
+    const existing = await client.query('SELECT shop_id FROM products WHERE id=$1 FOR UPDATE', [productId]);
     if (existing.rows[0]) {
-      const shop = await pool.query("SELECT owner_id FROM shops WHERE id=$1", [existing.rows[0].shop_id]);
-      if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
-        return res.status(403).json({ error: "Ce produit ne vous appartient pas" });
+      if (!(await ensureOwnedShop(client, existing.rows[0].shop_id, req.user.sub))) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
       }
     }
-  } else {
-    productId = crypto.randomUUID();
-  }
 
-  const result = await pool.query(
-    `INSERT INTO products (id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-     ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, subtitle=EXCLUDED.subtitle,
-       category=EXCLUDED.category, price=EXCLUDED.price, old_price=EXCLUDED.old_price,
-       condition=EXCLUDED.condition, city=EXCLUDED.city, stock=EXCLUDED.stock,
-       data=EXCLUDED.data, updated_at=NOW()
-     RETURNING *`,
-    [productId, targetShopId, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', stock || 0, data || {}]
-  );
-  res.status(201).json(result.rows[0]);
+    const result = await client.query(
+      `INSERT INTO products (id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, subtitle=EXCLUDED.subtitle,
+         category=EXCLUDED.category, price=EXCLUDED.price, old_price=EXCLUDED.old_price,
+         condition=EXCLUDED.condition, city=EXCLUDED.city, stock=EXCLUDED.stock,
+         data=EXCLUDED.data, updated_at=NOW()
+       RETURNING *`,
+      [productId, targetShopId, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', stock, data || {}]
+    );
+    const savedProduct = result.rows[0];
+    if (!(await ensureOwnedShop(client, savedProduct.shop_id, req.user.sub))) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+    }
+    const quantities = (await loadInventoryQuantities(client, [productId])).get(productId)
+      || { reserved: 0, occupied: 0 };
+    const available = availableStock(stock, quantities.occupied);
+    if (available === null) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(409).json({ error: 'Le stock existant ne peut pas être vérifié.' });
+    }
+    if (stock < quantities.occupied) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(409).json({ error: `Le stock ne peut pas être inférieur aux ${quantities.occupied} unités déjà réservées ou vendues.` });
+    }
+    await client.query('COMMIT');
+    inTransaction = false;
+    res.status(201).json({
+      ...savedProduct,
+      reserved_stock: quantities.reserved,
+      available_stock: available,
+    });
     await auditLog(req.user.sub, 'product_upsert', 'products', productId, req);
-  });
+  } catch (error) {
+    if (inTransaction) await client.query('ROLLBACK');
+    logError(error, 'product_upsert');
+    res.status(500).json({ error: 'Impossible d’enregistrer le produit' });
+  } finally {
+    client.release();
+  }
+});
 
 async function ownedShopIds(userId) {
   const result = await pool.query(
-    `SELECT id FROM collection_docs
-     WHERE collection='shops' AND doc->>'owner'=$1`,
-    [userId]
+    `SELECT id FROM shops WHERE owner_id::text=$1
+     UNION
+     SELECT id FROM collection_docs WHERE collection='shops' AND doc->>'owner'=$1`,
+    [String(userId)]
   );
   return result.rows.map(row => row.id);
+}
+
+async function upsertShopDocument(req, res, id, doc) {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return res.status(400).json({ error: 'Informations de boutique invalides' });
+  }
+  const name = cleanText(doc.name || doc.n, 160);
+  if (!name || id.length > 80) {
+    return res.status(400).json({ error: 'Nom ou identifiant de boutique invalide' });
+  }
+
+  const client = await pool.connect();
+  let inTransaction = false;
+  try {
+    await client.query('BEGIN');
+    inTransaction = true;
+    const [existingShop, existingDoc] = await Promise.all([
+      client.query('SELECT owner_id FROM shops WHERE id=$1 FOR UPDATE', [id]),
+      client.query("SELECT doc FROM collection_docs WHERE collection='shops' AND id=$1 FOR UPDATE", [id]),
+    ]);
+    const priorOwner = existingShop.rows[0]?.owner_id || existingDoc.rows[0]?.doc?.owner || null;
+    if (req.user.role === 'vendor' && priorOwner && String(priorOwner) !== String(req.user.sub)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+    }
+
+    const ownerId = req.user.role === 'vendor' ? req.user.sub : priorOwner || doc.owner || null;
+    const isPro = Boolean(doc.is_pro ?? doc.pro);
+    const description = cleanText(doc.description || doc.about, 2000) || null;
+    const city = cleanText(doc.city, 80) || null;
+    const data = doc.data && typeof doc.data === 'object' ? doc.data : {};
+    const savedDoc = {
+      ...doc,
+      id,
+      name,
+      n: name,
+      description,
+      about: description || '',
+      city,
+      is_pro: isPro,
+      pro: isPro,
+      ...(ownerId ? { owner: String(ownerId) } : {}),
+    };
+    const shop = await client.query(
+      `INSERT INTO shops (id,owner_id,name,description,city,is_pro,data)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (id) DO UPDATE SET
+         owner_id=EXCLUDED.owner_id, name=EXCLUDED.name, description=EXCLUDED.description,
+         city=EXCLUDED.city, is_pro=EXCLUDED.is_pro, data=EXCLUDED.data, updated_at=NOW()
+       WHERE shops.owner_id IS NOT DISTINCT FROM EXCLUDED.owner_id
+       RETURNING id`,
+      [id, ownerId, name, description, city, isPro, data]
+    );
+    if (!shop.rows[0]) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+    }
+    const saved = await client.query(
+      `INSERT INTO collection_docs (collection,id,doc)
+       VALUES ('shops',$1,$2)
+       ON CONFLICT (collection,id) DO UPDATE SET doc=EXCLUDED.doc, updated_at=NOW()
+       RETURNING doc`,
+      [id, JSON.stringify(savedDoc)]
+    );
+    await client.query('COMMIT');
+    inTransaction = false;
+    await auditLog(req.user.sub, 'shop_upsert', 'shops', id, req);
+    return res.json(saved.rows[0].doc);
+  } catch (error) {
+    if (inTransaction) await client.query('ROLLBACK');
+    logError(error, 'shop_upsert');
+    return res.status(500).json({ error: 'Impossible d’enregistrer la boutique' });
+  } finally {
+    client.release();
+  }
+}
+
+async function updateSaleStatus(req, res, id, doc) {
+  const status = doc?.status;
+  if (typeof status !== 'string' || !status) {
+    return res.status(400).json({ error: 'Statut de vente requis' });
+  }
+
+  const client = await pool.connect();
+  let inTransaction = false;
+  try {
+    await client.query('BEGIN');
+    inTransaction = true;
+    const result = await client.query(
+      "SELECT doc FROM collection_docs WHERE collection='sales' AND id=$1 FOR UPDATE",
+      [id]
+    );
+    if (!result.rows[0]) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(404).json({ error: 'Vente introuvable' });
+    }
+
+    const oldDoc = result.rows[0].doc || {};
+    if (req.user.role === 'buyer' && String(oldDoc.buyer) !== String(req.user.sub)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
+    }
+    if (req.user.role === 'vendor') {
+      const shops = await client.query(
+        `SELECT id FROM collection_docs
+         WHERE collection='shops' AND doc->>'owner'=$1`,
+        [String(req.user.sub)]
+      );
+      if (!shops.rows.some(shop => shop.id === oldDoc.vendor)) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
+      }
+    }
+
+    const currentStatus = oldDoc.status;
+    if (!(SALES_STATUS_TRANSITIONS[currentStatus] || []).includes(status)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(409).json({ error: `Transition de statut interdite: ${currentStatus} -> ${status}` });
+    }
+
+    if (req.user.role === 'buyer') {
+      const lastEvent = Array.isArray(oldDoc.hist) ? oldDoc.hist.at(-1) : null;
+      const recentDelivery = currentStatus === 'delivered'
+        && Number.isFinite(Number(lastEvent?.t))
+        && Date.now() - Number(lastEvent.t) < 7 * 86400000;
+      const allowed = status === 'cancelled'
+        ? ['pending', 'paid', 'preparing'].includes(currentStatus)
+        : status === 'delivered'
+          ? currentStatus === 'shipped'
+          : status === 'dispute'
+            ? currentStatus === 'shipped' || recentDelivery
+            : false;
+      if (!allowed) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return res.status(403).json({ error: 'Action de commande non autorisée à ce stade' });
+      }
+    } else if (req.user.role === 'vendor') {
+      const allowed = status === 'preparing'
+        ? currentStatus === 'paid'
+        : status === 'shipped'
+          ? currentStatus === 'preparing'
+          : status === 'cancelled'
+            ? ['pending', 'paid', 'preparing'].includes(currentStatus)
+            : false;
+      if (!allowed) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return res.status(403).json({ error: 'Action de vente non autorisée à ce stade' });
+      }
+    }
+
+    const productIds = [...new Set(
+      (Array.isArray(oldDoc.items) ? oldDoc.items : [])
+        .map(item => String(item?.id || ''))
+        .filter(Boolean)
+    )].sort();
+    if (productIds.length) {
+      await client.query(
+        'SELECT id FROM products WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',
+        [productIds]
+      );
+      await expireStockReservations(client, productIds);
+    }
+    const reservations = await client.query(
+      'SELECT product_id, status FROM stock_reservations WHERE sale_id=$1 ORDER BY product_id FOR UPDATE',
+      [id]
+    );
+    if (reservations.rows.length && status !== 'cancelled' && status !== 'refunded') {
+      const reservedProducts = new Set(reservations.rows.map(row => row.product_id));
+      if (productIds.some(productId => !reservedProducts.has(productId))
+        || reservations.rows.some(row => !['active', 'consumed'].includes(row.status))) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return res.status(409).json({ error: 'La réservation de stock a expiré ou a été libérée.' });
+      }
+    }
+
+    const history = Array.isArray(oldDoc.hist) ? oldDoc.hist : [];
+    const stockCommitted = oldDoc.stock_committed === true
+      || ['shipped', 'delivered', 'dispute', 'released'].includes(currentStatus)
+      || history.some(event => ['shipped', 'delivered', 'dispute', 'released'].includes(event?.s));
+    const cashOnDelivery = oldDoc.pay === 'À la livraison';
+    let escrow = oldDoc.escrow || oldDoc.escrow_status || 'none';
+    if (status === 'cancelled' || status === 'refunded') {
+      escrow = cashOnDelivery ? 'none' : 'refunded';
+    } else if (status === 'delivered' || status === 'released') {
+      escrow = 'released';
+    } else if (status === 'dispute' && !cashOnDelivery && escrow !== 'released') {
+      escrow = 'frozen';
+    }
+    const updated = {
+      ...oldDoc,
+      status,
+      escrow,
+      stock_committed: stockCommitted || status === 'shipped',
+      hist: [...history, {
+        s: status,
+        e: escrow,
+        t: Date.now(),
+        by: req.user.role === 'buyer' ? 'Acheteur' : req.user.role === 'vendor' ? 'Vendeur' : 'Oodo',
+      }],
+    };
+    const reservationAction = reservationActionForSaleStatus(status, stockCommitted);
+    if (reservationAction === 'confirm') {
+      await client.query(
+        `UPDATE stock_reservations
+         SET expires_at=NULL, updated_at=NOW()
+         WHERE sale_id=$1 AND status='active'`,
+        [id]
+      );
+    } else if (reservationAction === 'consume') {
+      await client.query(
+        `UPDATE stock_reservations
+         SET status='consumed', expires_at=NULL, updated_at=NOW()
+         WHERE sale_id=$1 AND status='active'`,
+        [id]
+      );
+    } else if (reservationAction === 'release') {
+      await client.query(
+        `UPDATE stock_reservations
+         SET status='released', expires_at=NULL, updated_at=NOW()
+         WHERE sale_id=$1 AND status='active'`,
+        [id]
+      );
+    }
+    const saved = await client.query(
+      "UPDATE collection_docs SET doc=$1, updated_at=NOW() WHERE collection='sales' AND id=$2 RETURNING doc",
+      [JSON.stringify(updated), id]
+    );
+    await client.query('COMMIT');
+    inTransaction = false;
+    await auditLog(req.user.sub, 'sale_update', 'sales', id, req);
+    return res.json(saved.rows[0].doc);
+  } catch (error) {
+    if (inTransaction) await client.query('ROLLBACK');
+    logError(error, 'sale_update');
+    return res.status(500).json({ error: 'Impossible de mettre à jour la vente' });
+  } finally {
+    client.release();
+  }
 }
 
 app.put('/api/collections/:collection/:id', authRequired, mutationLimiter, async (req, res) => {
@@ -681,6 +1061,11 @@ app.put('/api/collections/:collection/:id', authRequired, mutationLimiter, async
   if (!roles[req.user.role]?.includes(collection)) {
     return res.status(403).json({ error: 'Action non autorisée' });
   }
+  if (collection === 'sales') return updateSaleStatus(req, res, id, doc);
+  if (collection === 'products') {
+    return res.status(400).json({ error: 'Utilisez les routes produits pour modifier le stock' });
+  }
+  if (collection === 'shops') return upsertShopDocument(req, res, id, doc);
   const collErrors = validateCollectionUpdate(collection, req.user.role, doc);
   if (collErrors.length > 0) {
     return res.status(400).json({ error: collErrors.join(', ') });
@@ -843,27 +1228,72 @@ app.put('/api/products/:id', authRequired, mutationLimiter, async (req, res) => 
   if (!id) return res.status(400).json({ error: 'Identifiant de produit requis' });
   const errors = validateCollectionUpdate('products', req.user.role, fields);
   if (errors.length > 0) return res.status(400).json({ error: errors.join(', ') });
-  const product = await pool.query('SELECT shop_id FROM products WHERE id=$1', [id]);
-  if (!product.rows[0]) return res.status(404).json({ error: 'Produit introuvable' });
-  const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [product.rows[0].shop_id]);
-  if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
-    return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+  const client = await pool.connect();
+  let inTransaction = false;
+  let stockResponse = null;
+  try {
+    await client.query('BEGIN');
+    inTransaction = true;
+    const product = await client.query('SELECT shop_id FROM products WHERE id=$1 FOR UPDATE', [id]);
+    if (!product.rows[0]) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(404).json({ error: 'Produit introuvable' });
+    }
+    const shop = await client.query('SELECT owner_id FROM shops WHERE id=$1', [product.rows[0].shop_id]);
+    if (!shop.rows[0] || String(shop.rows[0].owner_id) !== String(req.user.sub)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+    }
+    if (Object.hasOwn(fields, 'stock')) {
+      const quantities = (await loadInventoryQuantities(client, [id])).get(id)
+        || { reserved: 0, occupied: 0 };
+      if (availableStock(fields.stock, quantities.occupied) === null) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return res.status(409).json({ error: 'Le stock existant ne peut pas être vérifié.' });
+      }
+      if (fields.stock < quantities.occupied) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return res.status(409).json({ error: `Le stock ne peut pas être inférieur aux ${quantities.occupied} unités déjà réservées ou vendues.` });
+      }
+      stockResponse = {
+        reserved_stock: quantities.reserved,
+        available_stock: availableStock(fields.stock, quantities.occupied),
+      };
+    }
+    const set = [];
+    const values = [];
+    let i = 1;
+    for (const [k, v] of Object.entries(fields)) {
+      set.push(k + ' = $' + i++);
+      values.push(v);
+    }
+    set.push('updated_at = NOW()');
+    values.push(id);
+    const result = await client.query(
+      'UPDATE products SET ' + set.join(', ') + ' WHERE id = $' + i + ' RETURNING *',
+      values
+    );
+    await client.query('COMMIT');
+    inTransaction = false;
+    await auditLog(req.user.sub, 'product_update', 'products', id, req);
+    res.json({ ...result.rows[0], ...stockResponse });
+  } catch (error) {
+    if (inTransaction) await client.query('ROLLBACK');
+    logError(error, 'product_update');
+    res.status(500).json({ error: 'Impossible de mettre à jour le produit' });
+  } finally {
+    client.release();
   }
-  const set = [];
-  const values = [];
-  let i = 1;
-  for (const [k, v] of Object.entries(fields)) {
-    set.push(k + ' = $' + i++);
-    values.push(v);
-  }
-  set.push('updated_at = NOW()');
-  values.push(id);
-  const result = await pool.query(
-    'UPDATE products SET ' + set.join(', ') + ' WHERE id = $' + i + ' RETURNING *',
-    values
-  );
-  await auditLog(req.user.sub, 'product_update', 'products', id, req);
-  res.json(result.rows[0]);
+});
+
+app.get('/api/shops/me', authRequired, requireRole('vendor', 'admin'), async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const shops = await ownedShopIds(req.user.sub);
+  res.json(shops.map(id => ({ id })));
 });
 
 app.put('/api/shops/:id', authRequired, mutationLimiter, async (req, res) => {
@@ -898,45 +1328,58 @@ app.put('/api/shops/:id', authRequired, mutationLimiter, async (req, res) => {
   res.json(result.rows[0]);
 });
 
-app.put('/api/collections/sales/:id', authRequired, mutationLimiter, async (req, res) => {
-  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
-  if (req.user.role !== 'vendor' && req.user.role !== 'admin') {
-    return res.status(403).json({ error: 'Accès vendeur requis' });
-  }
-  const id = String(req.params.id);
-  const { status, escrow_status, ...otherFields } = req.body || {};
-  if (!id) return res.status(400).json({ error: 'Identifiant de vente requis' });
-  const errors = validateCollectionUpdate('sales', req.user.role, { status, escrow_status });
-  if (errors.length > 0) return res.status(400).json({ error: errors.join(', ') });
-  const sale = await pool.query("SELECT doc FROM collection_docs WHERE collection='sales' AND id=$1", [id]);
-  if (!sale.rows[0]) return res.status(404).json({ error: 'Vente introuvable' });
-  const doc = sale.rows[0].doc || {};
-  const shopIds = req.user.role === 'vendor' ? await ownedShopIds(req.user.sub) : [];
-  if (req.user.role === 'vendor' && !shopIds.includes(doc.vendor)) {
-    return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
-  }
-  if (status && doc.status) {
-    const allowed = SALES_STATUS_TRANSITIONS[doc.status] || [];
-    if (!allowed.includes(status)) {
-      return res.status(403).json({ error: 'Transition de statut interdite: ' + doc.status + ' -> ' + status });
-    }
-  }
-  const newDoc = { ...doc };
-  if (status !== undefined) newDoc.status = status;
-  if (escrow_status !== undefined) newDoc.escrow_status = escrow_status;
-  const result = await pool.query(
-    "UPDATE collection_docs SET doc=$1, updated_at=NOW() WHERE collection='sales' AND id=$2 RETURNING *",
-    [JSON.stringify(newDoc), id]
-  );
-  await auditLog(req.user.sub, 'sale_update', 'sales', id, req);
-  res.json(result.rows[0].doc);
-});
-
 app.get('/api/collections/:collection', async (req, res) => {
   if (!pool) return res.json([]);
   const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
   // Collections publiques : accès sans auth, mais champs filtrés
-  if (['products', 'shops', 'reviews'].includes(collection)) {
+  if (collection === 'products') {
+    const [typedProducts, legacyProducts] = await Promise.all([
+      pool.query("SELECT * FROM products WHERE status='active' ORDER BY updated_at DESC"),
+      pool.query(
+        `SELECT id, doc FROM collection_docs
+         WHERE collection=$1 AND COALESCE(doc->>'status','active')='active'
+         ORDER BY updated_at DESC`,
+        [collection]
+      ),
+    ]);
+    const inventory = await loadInventoryQuantities(
+      pool,
+      [...typedProducts.rows, ...legacyProducts.rows].map(row => row.id)
+    );
+    const products = new Map();
+    for (const row of legacyProducts.rows) {
+      const doc = row.doc || {};
+      const stock = parseLegacyStock(doc.stock);
+      products.set(row.id, {
+        ...sanitizePublicDocument('products', {
+          id: row.id,
+          shop_id: doc.shop_id || doc.v || doc.vendor || null,
+          name: doc.name || doc.n,
+          subtitle: doc.subtitle || doc.sub,
+          category: doc.category || doc.cat,
+          price: doc.price,
+          old_price: doc.old_price ?? doc.old,
+          condition: doc.condition || doc.cond,
+          city: doc.city,
+          stock,
+          data: doc.data && typeof doc.data === 'object'
+            ? doc.data
+            : { ...(doc.img || doc.image ? { image: doc.img || doc.image } : {}) },
+        }),
+        reserved_stock: inventory.get(row.id)?.reserved ?? 0,
+        available_stock: availableStock(stock, inventory.get(row.id)?.occupied ?? 0),
+      });
+    }
+    for (const row of typedProducts.rows) {
+      products.set(row.id, {
+        ...sanitizePublicDocument('products', row),
+        reserved_stock: inventory.get(row.id)?.reserved ?? 0,
+        available_stock: availableStock(row.stock, inventory.get(row.id)?.occupied ?? 0),
+      });
+    }
+    return res.json([...products.values()]);
+  }
+  if (['shops', 'reviews'].includes(collection)) {
     const result = await pool.query(
       'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
       [collection]
@@ -1041,11 +1484,12 @@ function canVerifyProduct(product) {
 async function loadProductsForOrder(client, ids) {
   const map = new Map();
   const result = await client.query(
-    `SELECT p.id, p.shop_id, p.name, p.subtitle, p.category, p.price, p.condition, p.city, p.stock, p.data,
+    `SELECT p.id, p.shop_id, p.name, p.subtitle, p.category, p.price, p.condition, p.city, p.stock, p.status, p.data,
             s.name AS shop_name
      FROM products p
      LEFT JOIN shops s ON s.id = p.shop_id
      WHERE p.id = ANY($1::text[])
+     ORDER BY p.id
      FOR UPDATE OF p`,
     [ids]
   );
@@ -1054,7 +1498,9 @@ async function loadProductsForOrder(client, ids) {
   if (map.size !== ids.length) {
     const missing = ids.filter(id => !map.has(id));
     const docs = await client.query(
-      `SELECT id, doc FROM collection_docs WHERE collection='products' AND id = ANY($1::text[]) FOR UPDATE`,
+      `SELECT id, doc FROM collection_docs
+       WHERE collection='products' AND id = ANY($1::text[])
+       ORDER BY id FOR UPDATE`,
       [missing]
     );
     for (const row of docs.rows) {
@@ -1078,7 +1524,8 @@ async function loadProductsForOrder(client, ids) {
         price: Number(d.price),
         condition: d.cond || d.condition || 'Neuf',
         city: d.city || 'Abidjan',
-        stock: Number.isFinite(Number(d.stock)) ? Number(d.stock) : 9999,
+        stock: parseLegacyStock(d.stock),
+        status: d.status || 'active',
         data: d,
         shop_name: shopName || shopId || 'Boutique',
       });
@@ -1087,23 +1534,93 @@ async function loadProductsForOrder(client, ids) {
   return map;
 }
 
-async function loadSoldQuantities(client, ids) {
-  const result = await client.query(
+async function expireStockReservations(client, ids) {
+  if (!ids.length) return;
+  await client.query(
+    `UPDATE stock_reservations
+     SET status='expired', updated_at=NOW()
+     WHERE product_id=ANY($1::text[])
+       AND status='active'
+       AND expires_at IS NOT NULL
+       AND expires_at <= NOW()`,
+    [ids]
+  );
+}
+
+async function loadInventoryQuantities(client, ids) {
+  const inventory = new Map();
+  if (!ids.length) return inventory;
+
+  await expireStockReservations(client, ids);
+  const reservations = await client.query(
+    `SELECT product_id,
+            SUM(quantity) FILTER (
+              WHERE status='active' AND (expires_at IS NULL OR expires_at > NOW())
+            ) AS reserved,
+            SUM(quantity) AS occupied
+     FROM stock_reservations
+     WHERE product_id=ANY($1::text[])
+       AND (
+         status='consumed'
+         OR (status='active' AND (expires_at IS NULL OR expires_at > NOW()))
+       )
+     GROUP BY product_id`,
+    [ids]
+  );
+  for (const row of reservations.rows) {
+    inventory.set(row.product_id, {
+      reserved: Number(row.reserved || 0),
+      occupied: Number(row.occupied || 0),
+    });
+  }
+
+  const legacySales = await client.query(
     `SELECT item->>'id' AS product_id,
-            COALESCE(SUM(CASE WHEN (item->>'q') ~ '^[0-9]+$' THEN (item->>'q')::int ELSE 0 END), 0) AS sold
+            COALESCE(SUM(CASE WHEN (item->>'q') ~ '^[1-9][0-9]{0,9}$' THEN (item->>'q')::numeric ELSE 0 END), 0) AS sold,
+            COALESCE(SUM(CASE
+              WHEN COALESCE(cd.doc->>'status', '') NOT IN ('cancelled', 'refunded', 'shipped', 'delivered', 'dispute', 'released')
+                AND cd.doc->>'stock_committed' IS DISTINCT FROM 'true'
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(cd.doc->'hist') = 'array' THEN cd.doc->'hist' ELSE '[]'::jsonb END
+                  ) AS event
+                  WHERE event->>'s' IN ('shipped', 'delivered', 'dispute', 'released')
+                )
+              THEN CASE WHEN (item->>'q') ~ '^[1-9][0-9]{0,9}$' THEN (item->>'q')::numeric ELSE 0 END
+              ELSE 0
+            END), 0) AS reserved,
+            BOOL_OR(COALESCE((item->>'q') !~ '^[1-9][0-9]{0,9}$', TRUE)) AS has_invalid_quantity
      FROM collection_docs cd,
           LATERAL jsonb_array_elements(
             CASE WHEN jsonb_typeof(cd.doc->'items') = 'array' THEN cd.doc->'items' ELSE '[]'::jsonb END
           ) AS item
      WHERE cd.collection = 'sales'
-       AND COALESCE(cd.doc->>'status', '') NOT IN ('cancelled', 'refunded')
+       AND (
+         COALESCE(cd.doc->>'status', '') NOT IN ('cancelled', 'refunded')
+         OR cd.doc->>'stock_committed' = 'true'
+         OR EXISTS (
+           SELECT 1
+           FROM jsonb_array_elements(
+             CASE WHEN jsonb_typeof(cd.doc->'hist') = 'array' THEN cd.doc->'hist' ELSE '[]'::jsonb END
+           ) AS event
+           WHERE event->>'s' IN ('shipped', 'delivered', 'dispute', 'released')
+         )
+       )
        AND item->>'id' = ANY($1::text[])
+       AND NOT EXISTS (
+         SELECT 1 FROM stock_reservations sr WHERE sr.sale_id=cd.id
+       )
      GROUP BY item->>'id'`,
     [ids]
   );
-  const sold = new Map();
-  for (const row of result.rows) sold.set(row.product_id, Number(row.sold || 0));
-  return sold;
+  for (const row of legacySales.rows) {
+    const existing = inventory.get(row.product_id) || { reserved: 0, occupied: 0 };
+    existing.occupied += row.has_invalid_quantity ? Number.NaN : Number(row.sold || 0);
+    existing.reserved += row.has_invalid_quantity ? Number.NaN : Number(row.reserved || 0);
+    inventory.set(row.product_id, existing);
+  }
+  return inventory;
 }
 
 app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
@@ -1152,12 +1669,21 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
       requested.push({ key, id, quantity, option, ver });
     }
   }
+  let requestedByProduct;
+  try {
+    requestedByProduct = sumRequestedByProduct(requested);
+  } catch (error) {
+    if (error instanceof RangeError) {
+      return res.status(400).json({ error: 'Quantité totale invalide' });
+    }
+    throw error;
+  }
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    const ids = [...new Set(requested.map(line => line.id))];
+    const ids = [...requestedByProduct.keys()].sort();
     const products = await loadProductsForOrder(client, ids);
     const missing = ids.filter(id => !products.has(id));
     if (missing.length) {
@@ -1165,11 +1691,22 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Certains produits sont introuvables ou indisponibles.' });
     }
 
-    const sold = await loadSoldQuantities(client, ids);
-    for (const line of requested) {
-      const product = products.get(line.id);
-      const available = Math.max(0, Number(product.stock || 0) - Number(sold.get(line.id) || 0));
-      if (line.quantity > available) {
+    const inventory = await loadInventoryQuantities(client, ids);
+    for (const [productId, quantity] of requestedByProduct) {
+      const product = products.get(productId);
+      if (product.status !== 'active') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: `Le produit ${product.name} n’est plus disponible.` });
+      }
+      const available = availableStock(
+        parseLegacyStock(product.stock),
+        inventory.get(productId)?.occupied ?? 0
+      );
+      if (available === null) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: `Le stock de ${product.name} n’est pas renseigné ou vérifiable.` });
+      }
+      if (quantity > available) {
         await client.query('ROLLBACK');
         return res.status(409).json({ error: `Stock insuffisant pour ${product.name}.` });
       }
@@ -1189,6 +1726,9 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
     const cashOnDelivery = paymentMethod === 'À la livraison';
     const initialStatus = cashOnDelivery ? 'preparing' : 'pending';
     const initialEscrow = cashOnDelivery ? 'cod' : 'none';
+    const reservationExpiresAt = cashOnDelivery
+      ? null
+      : new Date(Date.now() + STOCK_RESERVATION_TTL_MINUTES * 60 * 1000);
 
     const lines = [];
     const sales = [];
@@ -1270,6 +1810,7 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
         mode: deliveryMode,
         status: initialStatus,
         escrow: initialEscrow,
+        stock_committed: false,
         createdAt: now,
         hist: [{ s: initialStatus, e: initialEscrow, t: now, by: 'Acheteur' }],
       });
@@ -1298,12 +1839,27 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
       return res.status(409).json({ error: 'Ce numéro de commande est déjà utilisé' });
     }
     for (const sale of sales) {
-      await client.query(
+      const insertedSale = await client.query(
         `INSERT INTO collection_docs (collection,id,doc)
          VALUES ('sales',$1,$2)
          ON CONFLICT (collection,id) DO NOTHING`,
         [sale.id, sale]
       );
+      if (insertedSale.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Une vente existe déjà pour ce numéro de commande' });
+      }
+      const quantitiesByProduct = new Map();
+      for (const item of sale.items) {
+        quantitiesByProduct.set(item.id, (quantitiesByProduct.get(item.id) || 0) + item.q);
+      }
+      for (const [productId, quantity] of quantitiesByProduct) {
+        await client.query(
+          `INSERT INTO stock_reservations (sale_id, product_id, quantity, expires_at)
+           VALUES ($1,$2,$3,$4)`,
+          [sale.id, productId, quantity, reservationExpiresAt]
+        );
+      }
     }
     for (const ver of verifications) {
       await client.query(
@@ -1367,7 +1923,12 @@ app.put('/api/carts/me', authRequired, mutationLimiter, async (req, res) => {
   }
   if (normalized.length > 0) {
     const ids = normalized.map(i => i.id);
-    const exists = await pool.query('SELECT id FROM products WHERE id = ANY($1::text[])', [ids]);
+    const exists = await pool.query(
+      `SELECT id FROM products WHERE id = ANY($1::text[])
+       UNION
+       SELECT id FROM collection_docs WHERE collection='products' AND id = ANY($1::text[])`,
+      [ids]
+    );
     const existingIds = new Set(exists.rows.map(r => r.id));
     const missing = normalized.filter(i => !existingIds.has(i.id));
     if (missing.length) {

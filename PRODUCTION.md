@@ -7,33 +7,38 @@ Checklist et procédures pour déployer Oodo en environnement de production rée
 - Docker et Docker Compose installés.
 - Un nom de domaine (ex. `oodo.ci`) avec un certificat SSL/TLS valide.
 - Une instance PostgreSQL accessible (ou le conteneur `postgres` fourni).
-- Les variables d’environnement de production définies (voir section 3).
+- Les variables d’environnement de production définies (voir section 2).
 
-## 2. Variables d’environnement obligatoires
+## 2. Secrets et variables obligatoires
 
-Créer un fichier `.env` à la racine du projet (non committé, présent dans `.gitignore`) :
+Créer localement les fichiers de secrets avant le premier démarrage. Le répertoire
+`secrets/` est ignoré par Git :
 
 ```bash
-# Application
-PORT=4173
-NODE_ENV=production
-
-# Base de données
-DATABASE_URL=postgresql://oodo:<mot_de_passe_fort>@postgres:5432/oodo
-
-# JWT - OBLIGATOIRE, générer des secrets uniques (32+ caractères)
-JWT_SECRET=<votre-secret-jwt-min-32-caracteres>
-JWT_REFRESH_SECRET=<votre-secret-refresh-min-32-caracteres>
-
-# Durées de vie des tokens
-JWT_ACCESS_EXPIRES_IN=15m
-JWT_REFRESH_EXPIRES_IN=7d
-
-# CORS - Origines autorisées en production (pas de '*')
-CORS_ORIGIN=https://oodo.ci,https://www.oodo.ci
+mkdir -p secrets
+chmod 700 secrets
+umask 077
+openssl rand -hex 32 > secrets/postgres_admin_password
+openssl rand -hex 32 > secrets/db_migrator_password
+openssl rand -hex 32 > secrets/db_app_password
+openssl rand -hex 32 > secrets/jwt_secret
+openssl rand -hex 32 > secrets/jwt_refresh_secret
+chmod 644 secrets/*
 ```
 
-**Règle absolue** : ne jamais commettre le fichier `.env`. Utiliser `.env.example` comme modèle.
+Les cinq secrets sont requis; ne pas réutiliser la même valeur. Les mots de passe
+PostgreSQL et les secrets JWT doivent faire au moins 32 caractères. Pour la
+production, créer un fichier `.env` non committé avec au minimum :
+
+```dotenv
+NODE_ENV=production
+CORS_ORIGIN=https://oodo.ci,https://www.oodo.ci
+WEB_PORT=8080
+JWT_ACCESS_EXPIRES_IN=15m
+JWT_REFRESH_EXPIRES_IN=7d
+```
+
+Le `.env` ne contient aucun secret. Ne jamais committer `.env` ni `secrets/`.
 
 ## 3. Génération des secrets JWT
 
@@ -49,38 +54,77 @@ Répéter pour `JWT_SECRET` et `JWT_REFRESH_SECRET` (deux valeurs différentes).
 
 ```bash
 # Construire et démarrer tous les services
-docker compose up --build -d
+docker compose -f docker-compose.yml up --build -d
 
 # Vérifier l'état des services
-docker compose ps
+docker compose -f docker-compose.yml ps
 
 # Tester le point de santé
-curl https://oodo.ci/api/health
+curl http://127.0.0.1:8080/api/health
 ```
 
 Le serveur **refusera de démarrer** si :
-- `JWT_SECRET` est absent, faible (< 32 car.) ou connu par défaut ;
-- `CORS_ORIGIN` est absent ou `*` en production.
+- un secret JWT manque ou fait moins de 32 caractères ;
+- `CORS_ORIGIN` est absent ou `*` en production ;
+- les secrets PostgreSQL requis sont absents.
 
-## 5. Configuration Nginx (reverse proxy)
+## 5. Développement
 
-Le fichier `nginx/oodo.conf` fournit un modèle de configuration pour un reverse proxy Nginx devant le conteneur `app`, avec terminaison SSL.
+Le fichier `docker-compose.dev.yml` ajoute uniquement les réglages de
+développement : `NODE_ENV=development`, frontend sur `127.0.0.1:4173` et
+PostgreSQL sur `127.0.0.1:5432`. Les secrets restent obligatoires.
 
-Adaptez les chemins des certificats SSL et le nom de domaine avant déploiement.
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
+```
 
-## 6. Base de données
+## 6. Réseau et rôles PostgreSQL
+
+- PostgreSQL n’a aucun port publié en production et est relié uniquement au
+  réseau Docker interne `data`.
+- L’API rejoint `data` et le réseau privé `web`; Nginx frontend ne rejoint que
+  `web`. Aucun service applicatif n’utilise le rôle d’administration.
+- `oodo_migrator` possède la base et exécute les migrations, sans privilèges
+  superutilisateur ni création de rôles.
+- `oodo_app` ne peut que lire, insérer, modifier et supprimer les données des
+  tables; aucun privilège de création/modification de schéma.
+- Les fichiers de secrets sont montés en lecture seule. L’API s’exécute sans
+  privilèges root, avec un système de fichiers en lecture seule.
+
+Pour une base existante avec le volume `oodo-postgres`, les scripts
+`/docker-entrypoint-initdb.d` ne sont pas rejoués automatiquement. Faire une
+sauvegarde, créer les cinq fichiers secrets, démarrer uniquement PostgreSQL puis
+exécuter une fois le script de provisionnement (il remplace le mot de passe
+admin existant et crée les rôles minimaux) :
+
+```bash
+docker compose -f docker-compose.yml up -d postgres
+docker compose -f docker-compose.yml exec -T postgres sh /docker-entrypoint-initdb.d/10-init-roles.sh
+```
+
+Ne pas supprimer le volume pour contourner cette étape : cela effacerait les
+données.
+
+## 7. Configuration Nginx (reverse proxy)
+
+Le fichier `nginx/oodo.conf` fournit un modèle de reverse proxy Nginx sur l’hôte
+avec terminaison SSL. Il transmet à `127.0.0.1:8080`, le port local publié par
+Compose en production. Adapter les certificats et le nom de domaine.
+
+## 8. Base de données
 
 - La migration s’exécute automatiquement au démarrage via le service `migrate`.
 - Le volume `oodo-postgres` persiste les données entre les redémarrages.
 - Pour sauvegarder :
 
 ```bash
-docker compose exec postgres pg_dump -U odoo odoo > backup_$(date +%F).sql
+docker compose -f docker-compose.yml exec -T postgres pg_dump -U oodo oodo > backup_$(date +%F).sql
 ```
 
-## 7. Checklist de sécurité avant mise en ligne
+## 9. Checklist de sécurité avant mise en ligne
 
-- [ ] `JWT_SECRET` et `JWT_REFRESH_SECRET` sont uniques et ≥ 32 caractères.
+- [ ] Les cinq secrets existent dans `secrets/`, sont uniques et non committés.
+- [ ] `JWT_SECRET` et `JWT_REFRESH_SECRET` sont distincts et ≥ 32 caractères.
 - [ ] `CORS_ORIGIN` liste uniquement les domaines de production (pas de `*`).
 - [ ] `NODE_ENV=production`.
 - [ ] Certificat SSL/TLS valide installé sur Nginx.
@@ -91,20 +135,20 @@ docker compose exec postgres pg_dump -U odoo odoo > backup_$(date +%F).sql
 - [ ] Les documents légaux (CGU, confidentialité) ont leurs sections « à compléter » remplies.
 - [ ] Tests d’intégration réussis avec une base de données réelle.
 
-## 8. Arrêt et maintenance
+## 10. Arrêt et maintenance
 
 ```bash
 # Arrêt propre
-docker compose down
+docker compose -f docker-compose.yml down
 
 # Arrêt et suppression des volumes (perte des données PostgreSQL)
-docker compose down -v
+docker compose -f docker-compose.yml down -v
 
 # Mise à jour
-docker compose pull
-docker compose up --build -d
+docker compose -f docker-compose.yml pull
+docker compose -f docker-compose.yml up --build -d
 ```
 
-## 9. Contacts et support
+## 11. Contacts et support
 
 Pour toute question relative à la sécurité ou au déploiement, consulter `SECURITY.md` ou contacter l’équipe technique via les canaux définis dans les CGU.

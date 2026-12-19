@@ -32,14 +32,31 @@ CREATE TABLE IF NOT EXISTS products (
   old_price NUMERIC(12,2),
   condition VARCHAR(30) NOT NULL,
   city VARCHAR(80),
-  stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
+  stock INTEGER NOT NULL DEFAULT 0,
   data JSONB NOT NULL DEFAULT '{}',
   status VARCHAR(30) NOT NULL DEFAULT 'active',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT products_stock_nonnegative_check CHECK (stock >= 0)
 );
 
 ALTER TABLE products ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'active';
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM products WHERE stock IS NULL OR stock < 0) THEN
+    RAISE EXCEPTION 'Invalid product stock exists; repair inventory before migration';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'products'::regclass
+      AND conname = 'products_stock_nonnegative_check'
+  ) THEN
+    ALTER TABLE products
+      ADD CONSTRAINT products_stock_nonnegative_check CHECK (stock >= 0);
+  END IF;
+END
+$$;
+ALTER TABLE products ALTER COLUMN stock SET NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_products_status ON products(status);
 
 CREATE TABLE IF NOT EXISTS carts (
@@ -83,6 +100,22 @@ CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders(buyer_id);
 CREATE INDEX IF NOT EXISTS idx_shops_owner ON shops(owner_id);
 CREATE INDEX IF NOT EXISTS idx_products_owner_shop ON products(shop_id);
 CREATE INDEX IF NOT EXISTS idx_collection_docs_collection_id ON collection_docs(collection, id);
+
+CREATE TABLE IF NOT EXISTS stock_reservations (
+  sale_id VARCHAR(120) NOT NULL,
+  product_id VARCHAR(80) NOT NULL,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  status VARCHAR(20) NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'released', 'expired', 'consumed')),
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (sale_id, product_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_reservations_active_product
+  ON stock_reservations(product_id, expires_at)
+  WHERE status = 'active';
 
 -- Revocation des sessions / tokens
 CREATE TABLE IF NOT EXISTS revoked_tokens (

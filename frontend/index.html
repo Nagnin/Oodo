@@ -613,7 +613,7 @@ const legacyCard=p=>{if(!p) return '';const v=vBy(p.v)||{};const pr=disc(p);cons
   <div class="meta">${p.rev?stars(p.rate)+'<span>('+p.rev+')</span>':'<span class="pill">Nouveau</span>'}<span class="pill" style="margin-left:auto">${esc(p.cond||'Neuf')}</span></div>
   <div class="prow"><div class="price">${fmt(p.price)}</div>${p.old?`<span class="old">${fmt(p.old)}</span>`:''}</div>
   <div class="meta"><span>${esc(v.n||'Boutique Oodo')}</span>${v.pro?'<span class="pill pro">Pro</span>':''}</div>
-  <div class="loc">${ic('pin')}<span>${esc(p.city||v.city||'Côte d’Ivoire')}</span>${oos?'<span class="pill ko" style="margin-left:auto">Rupture</span>':'<span class="mut" style="margin-left:auto">'+stockOf(p)+' en stock</span>'}</div>
+  <div class="loc">${ic('pin')}<span>${esc(p.city||v.city||'Côte d’Ivoire')}</span>${oos?'<span class="pill ko" style="margin-left:auto">'+(stockKnown(p)?'Rupture':'Stock inconnu')+'</span>':'<span class="mut" style="margin-left:auto">'+stockOf(p)+' en stock</span>'}</div>
   <button class="btn block ${oos?'ghost':''}" data-add="${p.id}" ${oos?'disabled':''}>${oos?'Indisponible':ic('cart')+'Ajouter au panier'}</button>
 </article>`};
 const P=id=>PRODUCTS.find(p=>p.id===id)||((d=>d?normProd(d):null)(DATA.products.find(p=>p.id===id)));
@@ -777,7 +777,7 @@ return phead([[c.n+' '+c.n2,'cat-'+c.s],[p.name]],'')+`<div class="wrap page"><d
 <aside class="stick"><div class="panel pinfo"><div class="meta">${p.rev?stars(p.rate)+'<span>'+p.rev+' avis</span>':'<span class="pill">Nouveau</span>'}<span class="pill" style="margin-left:auto">${esc(p.cond||'Neuf')}</span></div><h1 style="margin:8px 0">${esc(nm(p))}</h1>
 <div class="price">${fmt(p.price)}${p.old?`<span class="old">${fmt(p.old)}</span> <span class="pill ko">-${disc(p)}%</span>`:''}</div>
 ${opts?`<span class="lab">${p.kind==='shoe'?'Pointure':'Version'}</span><div class="opt" data-opts>${opts.map((o,i)=>`<button class="${i==1?'on':''}" data-opt="${o}">${o}</button>`).join('')}</div>`:''}
-<span class="lab">Quantité</span><div class="qty"><button data-pq="-1" aria-label="Moins">${ic('minus')}</button><span id="pq">1</span><button data-pq="1" aria-label="Plus">${ic('plus')}</button></div> <small class="${stockOf(p)<10?'or':'mut'}">${stockOf(p)<1?'Rupture de stock':stockOf(p)<10?'Plus que '+stockOf(p)+' en stock':stockOf(p)+' en stock'}</small>
+<span class="lab">Quantité</span><div class="qty"><button data-pq="-1" aria-label="Moins">${ic('minus')}</button><span id="pq">1</span><button data-pq="1" aria-label="Plus">${ic('plus')}</button></div> <small class="${stockOf(p)<10?'or':'mut'}">${!stockKnown(p)?'Stock non vérifiable':stockOf(p)<1?'Rupture de stock':stockOf(p)<10?'Plus que '+stockOf(p)+' en stock':stockOf(p)+' en stock'}</small>
 <div style="display:grid;gap:10px;margin-top:16px"><button class="btn" data-addp="${p.id}" ${stockOf(p)<1?'disabled':''}>${ic('cart')}Ajouter au panier</button><button class="btn navy" data-buy="${p.id}" ${stockOf(p)<1?'disabled':''}>Acheter maintenant</button><button class="btn ghost" data-fav="${p.id}">${ic('heart')}${f?'Dans mes favoris':'Ajouter aux favoris'}</button></div>
 ${canVerify(p)?`<div class="note" style="margin-top:14px">${ic('shield')} <b>Vérification Oodo disponible</b> : ${pctS(cfg().verifRate)} du prix (${fmt(verFeeOf(p,1))}), à ajouter dans le panier. ${VCHK[p.cat]?('Contrôle : '+VCHK[p.cat].join(', ')+'.'):''}</div>`:''}<div class="note" style="margin-top:14px">${ic('truck')} Livraison estimée à ${esc(city)} : ${VILLES.includes(city)?'3 à 5 jours':'24 à 72 h'}. Paiement selon les options disponibles.</div></div>
 <div class="panel" style="margin-top:14px"><div style="display:flex;gap:12px;align-items:center"><div class="logo-c" style="overflow:hidden">${logoHtml}</div><div><b>${esc(v.n)}</b> ${v.pro?'<span class="pill pro">Vendeur Pro</span>':''}<div class="meta">${vst(v)}<span>${esc(v.city||p.city||'Côte d’Ivoire')}</span></div></div></div><div style="display:flex;gap:8px;margin-top:12px"><a class="btn ghost sm" href="#boutique-${esc(v.id||p.v||'')}">Voir la boutique</a><a class="btn ghost sm" href="https://wa.me/2250758882140" target="_blank" rel="noopener">${brandLogo('whatsapp','brand-logo--inline')}WhatsApp</a></div></div></aside></div>
@@ -994,6 +994,8 @@ function normProd(d){
  const cat=d.cat||d.category||'autre';
  const rv=DATA.reviews.filter(r=>r.product===d.id);
  const rate=rv.length?+(rv.reduce((a,r)=>a+(+r.rating||0),0)/rv.length).toFixed(1):(+d.rate||0);
+ const stock=d.stock==null||d.stock===''?null:Number(d.stock);
+ const availableStock=d.available_stock==null||d.available_stock===''?null:Number(d.available_stock);
  return {
   id:d.id,
   name:d.name||'Produit',
@@ -1008,10 +1010,13 @@ function normProd(d){
   v:d.v||d.shop_id||d.vendor||'',
   kind:d.kind||KIND[cat]||'box',
   col:d.col||'#5B3FD1',
-  stock:Number.isFinite(+d.stock)?+d.stock:0,
+  stock:Number.isSafeInteger(stock)&&stock>=0?stock:null,
+  availableStock:Number.isSafeInteger(availableStock)&&availableStock>=0?availableStock:null,
+  availableStockKnown:Object.hasOwn(d,'available_stock'),
+  availableStockBaseline:Number.isSafeInteger(Number(d.available_stock_sold_baseline))&&Number(d.available_stock_sold_baseline)>=0?Number(d.available_stock_sold_baseline):null,
   sold:+d.sold||0,
   isNew:!!d.isNew||!!d.is_new||false,
-  img:d.img||d.image||'',
+  img:d.img||d.image||d.data?.image||'',
   x:1
  };
 }
@@ -1024,13 +1029,34 @@ function rebuild(){
  PRODUCTS.length=0; PRODUCTS.push(...pmap.values());
 }
 rebuild();
-async function put(n,doc){const i=DATA[n].findIndex(x=>x.id===doc.id);i<0?DATA[n].push(doc):DATA[n][i]=doc;rebuild();
-if(DBH){if(!CANW){toast('Votre accès est en lecture seule : enregistrement impossible.');return false}try{await DBH.doc(n+'/'+doc.id).set(doc)}catch(e){toast('Enregistrement impossible, réessayez.');return false}}
-else{S.local[n]=DATA[n];save()}
-if(!DBH&&apiToken())try{
- await apiRequest('/collections/'+encodeURIComponent(n)+'/'+encodeURIComponent(doc.id),{method:'PUT',body:JSON.stringify(doc)});
-}catch(e){toast(e.message);return false}
-return true}
+async function put(n,doc){
+ const i=DATA[n].findIndex(x=>x.id===doc.id),previous=i<0?null:DATA[n][i];
+ if(DBH&&!CANW){toast('Votre accès est en lecture seule : enregistrement impossible.');return false}
+ const restore=()=>{const currentIndex=DATA[n].findIndex(x=>x.id===doc.id);if(previous){if(currentIndex<0)DATA[n].push(previous);else DATA[n][currentIndex]=previous}else if(currentIndex>=0)DATA[n].splice(currentIndex,1);rebuild();S.local[n]=DATA[n];save()};
+ i<0?DATA[n].push(doc):DATA[n][i]=doc;rebuild();
+ if(DBH){
+  try{await DBH.doc(n+'/'+doc.id).set(doc)}
+  catch(e){restore();toast('Enregistrement impossible, réessayez.');return false}
+ }else{
+  S.local[n]=DATA[n];save();
+  if(apiToken())try{
+   if(n==='products'){
+    const data={...(doc.data&&typeof doc.data==='object'?doc.data:{}),...(doc.description?{description:doc.description}:{}),...((doc.img||doc.image)?{image:doc.img||doc.image}:{})};
+    const saved=await apiRequest('/products',{method:'POST',body:JSON.stringify({
+     id:doc.id,shop_id:doc.shop_id||doc.v,name:doc.name,subtitle:doc.subtitle||doc.sub,
+     category:doc.category||doc.cat,price:doc.price,old_price:doc.old_price??doc.old,
+     condition:doc.condition||doc.cond,city:doc.city,stock:doc.stock,data
+    })});
+    doc.available_stock=saved.available_stock;
+    doc.available_stock_sold_baseline=sold(doc.id);
+    rebuild();
+   }else{
+    await apiRequest('/collections/'+encodeURIComponent(n)+'/'+encodeURIComponent(doc.id),{method:'PUT',body:JSON.stringify(doc)});
+   }
+  }catch(e){restore();toast(e.message);return false}
+ }
+ return true
+}
 async function del(n,id){DATA[n]=DATA[n].filter(x=>x.id!==id);rebuild();if(DBH){try{await DBH.doc(n+'/'+id).delete()}catch(e){}}else{S.local[n]=DATA[n];save()}}
 let _rt;function afterData(){rebuild();counts();clearTimeout(_rt);_rt=setTimeout(()=>{const a=document.activeElement;if(a&&/INPUT|TEXTAREA|SELECT/.test(a.tagName)&&$('#main').contains(a))return;if(/^(commande|connexion|inscription|vendeur-nouveau|compte-adresses|compte-parametres|contact)$/.test(cur))return;render(1)},250)}
 (async()=>{try{if(document.readyState!=='complete')await new Promise(r=>addEventListener('load',r));const cl=window.claude;if(!cl||!cl.use)return;const[db,user]=await Promise.all([cl.use('db'),cl.use('user')]);if(!db)return;DBH=db;UID=user?await user.id():null;
@@ -1045,8 +1071,11 @@ const epill=e=>`<span class="pill ${(ESL[e]||ESL.none)[1]}">${(ESL[e]||ESL.none)
 const myId=()=>UID||'local';
 const mySales=()=>DATA.sales.filter(s=>s.buyer===myId());
 const dead=s=>s==='cancelled'||s==='refunded';
-const sold=pid=>DATA.sales.reduce((a,s)=>a+(dead(s.status)?0:s.items.filter(i=>i.id===pid).reduce((x,i)=>x+i.q,0)),0);
-const stockOf=p=>Math.max(0,p.stock-sold(p.id));
+const saleConsumesStock=s=>!dead(s.status)||s.stock_committed===true||(Array.isArray(s.hist)?s.hist:[]).some(h=>['shipped','delivered','dispute','released'].includes(h.s));
+const soldIn=(sales,pid)=>sales.reduce((a,s)=>a+(saleConsumesStock(s)?(Array.isArray(s.items)?s.items:[]).filter(i=>i.id===pid).reduce((x,i)=>{const q=Number(i.q);return x+(Number.isSafeInteger(q)&&q>0?q:0)},0):0),0);
+const sold=pid=>soldIn(DATA.sales,pid);
+const stockKnown=p=>p.availableStockKnown?Number.isSafeInteger(p.availableStock)&&p.availableStock>=0:Number.isSafeInteger(p.stock)&&p.stock>=0;
+const stockOf=p=>p.availableStockKnown?(stockKnown(p)?Math.max(0,p.availableStock-(Number.isSafeInteger(p.availableStockBaseline)?sold(p.id)-p.availableStockBaseline:0)):0):(stockKnown(p)?Math.max(0,p.stock-sold(p.id)):0);
 const isCod=s=>s.pay==='À la livraison';
 const effect=s=>s.escrow==='released'?(isCod(s)?-s.commission:s.payout):0;
 const pend=s=>(s.escrow==='held'||s.escrow==='frozen')&&!isCod(s)?s.payout:0;
@@ -1066,6 +1095,7 @@ async function syncApiData(){
  DATA.shops=shops;DATA.products=products;DATA.reviews=reviews;
  DATA.sales=sales.length?sales:orders.flatMap(order=>order.data?.sales||[]);
  DATA.verifications=orders.flatMap(order=>order.data?.verifications||[]);
+ DATA.products=DATA.products.map(product=>({...product,available_stock_sold_baseline:soldIn(DATA.sales,product.id)}));
  S.local.sales=DATA.sales;S.local.shops=DATA.shops;S.local.products=DATA.products;S.local.reviews=DATA.reviews;
  rebuild();save();afterData();
 }
@@ -1075,8 +1105,8 @@ async function syncApiData(){
   const user=await apiRequest('/auth/me');
   setUserSession(user,apiToken());
   if(user.role==='vendor'){
-   const shops=await apiRequest('/collections/shops');
-   const shop=shops.find(x=>x.owner===user.id);
+   const shops=await apiRequest('/shops/me');
+   const shop=shops[0];
    if(shop)S.user.shop=shop.id;
   }
   await syncApiData();
@@ -1085,11 +1115,11 @@ async function syncApiData(){
   console.error('Session Oodo invalide:',error);
  }
 })();
-async function saleAct(id,act,actor){let createDeliveryLater=false;const s=DATA.sales.find(x=>x.id===id);if(!s)return;const n={...s,hist:[...s.hist]};
+async function saleAct(id,act,actor){let createDeliveryLater=false;const s=DATA.sales.find(x=>x.id===id);if(!s)return;const n={...s,hist:[...(Array.isArray(s.hist)?s.hist:[])]};
 const mv=(st,es,by)=>{n.status=st;if(es)n.escrow=es;n.hist.push({s:st,e:n.escrow,t:Date.now(),by})};const cod=isCod(s);
 if(act==='prepare'&&s.status==='paid')mv('preparing',null,'Vendeur');
 else if(act==='ship'&&s.status==='preparing'){if(DATA.verifications.some(v=>v.saleId===s.id&&!['verified','failed_accepted'].includes(v.status))){toast('La vérification Oodo doit être terminée, ou acceptée par l\'acheteur, avant l\'expédition.');return}mv('shipped',null,'Vendeur');createDeliveryLater=true}
-else if(act==='cancel'&&(s.status==='paid'||s.status==='preparing'))mv('cancelled',cod?'none':'refunded',actor);
+else if(act==='cancel'&&['pending','paid','preparing'].includes(s.status))mv('cancelled',cod?'none':'refunded',actor);
 else if(act==='confirm'&&s.status==='shipped')mv('delivered','released','Acheteur');
 else if(act==='acceptfail'&&s.status!=='cancelled'){for(const v of DATA.verifications.filter(x=>x.saleId===s.id&&x.status==='failed'))await put('verifications',{...v,status:'failed_accepted'});await syncLedger(s.id);toast('Produit accepté : le vendeur peut l\'expédier');return}
 else if(act==='dispute'&&(s.status==='shipped'||(s.status==='delivered'&&Date.now()-s.hist[s.hist.length-1].t<7*864e5)))mv('dispute',s.escrow==='released'?'released':(cod?s.escrow:'frozen'),'Acheteur');
@@ -1098,7 +1128,7 @@ else if(act==='release'&&s.status==='dispute')mv('delivered','released','Oodo');
 else{toast('Action impossible à ce stade.');return}
 if(await put('sales',n)){if(createDeliveryLater)await createDelivery(n);if(act==='confirm'){const d=DATA.deliveries.find(x=>x.saleId===n.id);if(d&&d.status!=='livrée')await put('deliveries',{...d,status:'livrée',history:[...d.history,{s:'livrée',t:Date.now()}]})}await syncLedger(n.id);toast('Statut mis à jour')}}
 const btn=(id,a,l,c='ghost')=>`<button class="btn sm ${c}" data-sale="${id}|${a}">${l}</button>`;
-function buyerActs(s){const a=[];if(s.status==='paid'||s.status==='preparing')a.push(btn(s.id,'cancel','Annuler la commande'));if(s.status==='shipped')a.push(btn(s.id,'confirm','Confirmer la réception','')+btn(s.id,'dispute','Signaler un problème'));if(s.status==='delivered'&&Date.now()-s.hist[s.hist.length-1].t<7*864e5)a.push(btn(s.id,'dispute','Demander un retour'));return a.join(' ')}
+function buyerActs(s){const a=[];if(['pending','paid','preparing'].includes(s.status))a.push(btn(s.id,'cancel','Annuler la commande'));if(s.status==='shipped')a.push(btn(s.id,'confirm','Confirmer la réception','')+btn(s.id,'dispute','Signaler un problème'));if(s.status==='delivered'&&Date.now()-s.hist[s.hist.length-1].t<7*864e5)a.push(btn(s.id,'dispute','Demander un retour'));return a.join(' ')}
 function saleBlock(s,role){const v=vBy(s.vendor);return `<div class="panel" style="margin-bottom:14px"><div class="bar"><b>${ic('store')} ${esc(s.vendorName)}</b><span>${spill(s.status)} ${epill(s.escrow)}</span></div>
 ${s.items.map(i=>`<div class="sum"><span>${i.q} × ${esc(i.name)}${i.opt?' ('+esc(i.opt)+')':''}</span><b>${fmt(i.price*i.q)}</b></div>`).join('')}
 <div class="sum"><span>Livraison</span><b>${s.ship?fmt(s.ship):'Offerte'}</b></div>${s.discount?`<div class="sum"><span>Remise</span><b class="or">-${fmt(s.discount)}</b></div>`:''}
@@ -1135,7 +1165,7 @@ return vWrap('vendeur','Tableau de bord',`<p class="mut" style="margin-top:-8px"
 R['vendeur-statistiques']=()=>{const m=mine().filter(ok);return vWrap('vendeur-statistiques','Statistiques',`<div class="kpi"><div><small>Chiffre d'affaires</small><b>${fmt(m.reduce((a,s)=>a+s.sub,0))}</b></div><div><small>Commandes</small><b>${m.length}</b></div><div><small>Panier moyen</small><b>${fmt(m.length?m.reduce((a,s)=>a+s.sub,0)/m.length:0)}</b></div><div><small>Litiges</small><b>${mine().filter(s=>s.status==='dispute'||s.status==='refunded').length}</b></div></div><div class="panel">${chart2(week())}</div>`)};
 R['vendeur-commandes']=()=>vWrap('vendeur-commandes','Commandes',salesTable(mine()));
 R['vendeur-expeditions']=()=>{const a=mine().filter(s=>s.status==='preparing'),b=mine().filter(s=>s.status==='shipped');return vWrap('vendeur-expeditions','Expéditions',`<h3 style="margin-bottom:8px">À expédier</h3>${salesTable(a)}<h3 style="margin:16px 0 8px">En transit (en attente de confirmation de l'acheteur)</h3>${salesTable(b)}`)};
-R['vendeur-produits']=()=>{const l=PRODUCTS.filter(p=>p.v===myShop());return vWrap('vendeur-produits','Produits',`<div class="panel tw">${l.length?`<table><tr><th>Produit</th><th>État</th><th>Prix</th><th>Stock restant</th><th></th></tr>${l.map(p=>`<tr><td><a href="#produit-${p.id}"><b>${esc(nm(p))}</b></a></td><td>${p.cond}</td><td>${fmt(p.price)}</td><td>${stockOf(p)}</td><td>${p.x?btn(p.id,'delp','Supprimer'):''}</td></tr>`).join('')}</table>`:empty('box','Aucun produit','Ajoutez votre premier produit.')}</div><a class="btn" style="margin-top:14px" href="#vendeur-nouveau">${ic('plus')}Ajouter un produit</a>`)};
+R['vendeur-produits']=()=>{const l=PRODUCTS.filter(p=>p.v===myShop());return vWrap('vendeur-produits','Produits',`<div class="panel tw">${l.length?`<table><tr><th>Produit</th><th>État</th><th>Prix</th><th>Stock restant</th><th></th></tr>${l.map(p=>`<tr><td><a href="#produit-${p.id}"><b>${esc(nm(p))}</b></a></td><td>${p.cond}</td><td>${fmt(p.price)}</td><td>${stockKnown(p)?stockOf(p):'Non vérifiable'}</td><td>${p.x?btn(p.id,'delp','Supprimer'):''}</td></tr>`).join('')}</table>`:empty('box','Aucun produit','Ajoutez votre premier produit.')}</div><a class="btn" style="margin-top:14px" href="#vendeur-nouveau">${ic('plus')}Ajouter un produit</a>`)};
 R['vendeur-nouveau']=()=>vWrap('vendeur-nouveau','Ajouter un produit',`<form class="panel" data-form="newp"><label class="lab" for="np">Titre</label><input class="inp" id="np" name="t" required><div class="two-f"><div><label class="lab" for="nc">Catégorie</label><select class="inp" id="nc" name="cat">${CATS.map(c=>`<option value="${c.s}">${c.n} ${c.n2}</option>`).join('')}</select></div><div><label class="lab" for="ne">État</label><select class="inp" id="ne" name="cond"><option>Neuf</option><option>Occasion</option><option>Reconditionné</option></select></div><div><label class="lab" for="npr">Prix (FCFA)</label><input class="inp" id="npr" name="price" type="number" min="500" required></div><div><label class="lab" for="nold">Ancien prix (optionnel)</label><input class="inp" id="nold" name="old" type="number" min="0"></div><div><label class="lab" for="ns">Stock</label><input class="inp" id="ns" name="stock" type="number" min="1" value="1" required></div><div><label class="lab" for="nv">Commune</label><select class="inp" id="nv" name="city">${COMM.map(c=>`<option>${c}</option>`).join('')}</select></div></div><div class="note" style="margin-top:12px">Les photos seront ajoutées avec le stockage d'images. En attendant, une illustration de la catégorie est affichée.</div><button class="btn" style="margin-top:14px">Publier le produit</button></form>`);
 R['vendeur-avis']=()=>{const ids=PRODUCTS.filter(p=>p.v===myShop()).map(p=>p.id);const l=DATA.reviews.filter(r=>ids.includes(r.product));return vWrap('vendeur-avis','Avis',`<div class="panel">${l.map(r=>`<div class="fgrp"><b>${esc(r.name)}</b> <span class="stars" style="display:inline-flex">${ic('star','fill').repeat(r.rating)}</span> <small class="mut">sur ${esc(P(r.product)?.name||'')}</small><p style="margin:4px 0 0">${esc(r.text)}</p></div>`).join('')||'<p>Aucun avis pour le moment.</p>'}</div>`)};
 R['vendeur-finances']=()=>{const m=money(),wd=DATA.payouts.filter(p=>p.vendor===myShop()).sort((a,b)=>b.createdAt-a.createdAt);
@@ -1429,8 +1459,8 @@ if(k==='auth'){
     try{await apiRequest('/collections/shops/'+encodeURIComponent(shopId),{method:'PUT',body:JSON.stringify(shop)});S.user.shop=shopId;S.local.shops=[...(S.local.shops||[]),shop];}
     catch(error){$('#ea').textContent='Compte créé, mais la boutique n’a pas pu être enregistrée : '+error.message;return}
    }else if(!register&&result.user.role==='vendor'){
-    const shops=await apiRequest('/collections/shops');
-    const shop=shops.find(x=>x.owner===result.user.id);if(shop)S.user.shop=shop.id;
+    const shops=await apiRequest('/shops/me');
+    if(shops[0])S.user.shop=shops[0].id;
    }
    save();
    try{await syncApiData()}catch(error){console.error('Synchronisation du compte impossible:',error)}
@@ -1451,7 +1481,7 @@ if(k==='newp'){(async()=>{
     if(f.size>2*1024*1024){toast('Image produit trop lourde (2 Mo max).');return}
     img=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(String(r.result));r.onerror=()=>rej(new Error('Lecture image impossible'));r.readAsDataURL(f);});
   }
-  const doc={id,name:(d.t||'').trim(),sub:'',cat:d.cat,category:d.cat,price:+d.price,old:+d.old||0,old_price:+d.old||0,cond:d.cond,condition:d.cond,city:(d.city||'Abidjan').trim()||'Abidjan',v:myShop(),shop_id:myShop(),stock:+d.stock||0,description:(d.desc||'').trim(),img,createdAt:Date.now()};
+  const doc={id,name:(d.t||'').trim(),sub:'',cat:d.cat,category:d.cat,price:+d.price,old:+d.old||0,old_price:+d.old||0,cond:d.cond,condition:d.cond,city:(d.city||'Abidjan').trim()||'Abidjan',v:myShop(),shop_id:myShop(),stock:String(d.stock??'').trim()===''?null:Number(d.stock),description:(d.desc||'').trim(),img,createdAt:Date.now()};
   const o=await put('products',doc);
   if(o){toast('Produit publié');location.hash='vendeur-produits'}
  })().catch(e=>toast(e.message||'Publication impossible'))}

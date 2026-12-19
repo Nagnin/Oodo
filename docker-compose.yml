@@ -5,61 +5,133 @@ services:
     environment:
       POSTGRES_DB: oodo
       POSTGRES_USER: oodo
-      POSTGRES_PASSWORD: oodo
-    ports:
-      - "5432:5432"
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+    secrets:
+      - postgres_admin_password
+      - db_migrator_password
+      - db_app_password
     volumes:
       - oodo-postgres:/var/lib/postgresql/data
+      - ./backend/db/init-roles.sh:/docker-entrypoint-initdb.d/10-init-roles.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U oodo -d oodo"]
+      test:
+        - CMD-SHELL
+        - PGPASSWORD="$$(cat /run/secrets/postgres_admin_password)" psql -h 127.0.0.1 -U oodo -d oodo -Atqc 'SELECT 1' | grep -qx 1
       interval: 5s
       timeout: 5s
       retries: 12
+      start_period: 10s
+    networks:
+      - data
 
   migrate:
     build:
       context: ./backend
     environment:
-      DATABASE_URL: postgresql://oodo:oodo@postgres:5432/oodo
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: oodo
+      PGUSER: oodo_migrator
+      PGPASSWORD_FILE: /run/secrets/db_migrator_password
+      NODE_ENV: production
+    secrets:
+      - db_migrator_password
     command: ["npm", "run", "db:migrate"]
     depends_on:
       postgres:
         condition: service_healthy
     restart: "no"
+    networks:
+      - data
 
   app:
     build:
       context: ./backend
     environment:
       PORT: 4173
-      DATABASE_URL: postgresql://oodo:oodo@postgres:5432/oodo
-      JWT_SECRET: ${JWT_SECRET}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: oodo
+      PGUSER: oodo_app
+      PGPASSWORD_FILE: /run/secrets/db_app_password
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      JWT_REFRESH_SECRET_FILE: /run/secrets/jwt_refresh_secret
       JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
       JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
       NODE_ENV: ${NODE_ENV:-production}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
+    secrets:
+      - db_app_password
+      - jwt_secret
+      - jwt_refresh_secret
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4173/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:4173/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
       interval: 10s
       timeout: 5s
       retries: 12
+      start_period: 15s
+    networks:
+      - data
+      - web
 
   frontend:
     build:
       context: ./frontend
     ports:
-      - "${PORT:-4173}:80"
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
     depends_on:
       app:
         condition: service_healthy
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - web
 
 volumes:
   oodo-postgres:
+
+networks:
+  data:
+    internal: true
+  web:
+    internal: true
+
+secrets:
+  postgres_admin_password:
+    file: ./secrets/postgres_admin_password
+  db_migrator_password:
+    file: ./secrets/db_migrator_password
+  db_app_password:
+    file: ./secrets/db_app_password
+  jwt_secret:
+    file: ./secrets/jwt_secret
+  jwt_refresh_secret:
+    file: ./secrets/jwt_refresh_secret

@@ -10,36 +10,41 @@ backend/   API Express, migrations PostgreSQL et scripts serveur
 nginx/     Configuration Nginx de production (modèle)
 ```
 
-## Démarrage Docker
+## Démarrage Docker en développement
 
 Avec Docker Desktop ou Docker Engine installé :
 
 ```bash
-docker compose up --build -d
+# Créer les secrets locaux décrits dans PRODUCTION.md, section 2.
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
 ```
 
-Ouvrir http://localhost:4173.
+Ouvrir http://localhost:4173. La base reste sur le réseau Docker; son port local
+est lié à `127.0.0.1:5432` uniquement pour les outils de développement.
 
 Vérifier les services :
 
 ```bash
-docker compose ps
+docker compose -f docker-compose.yml -f docker-compose.dev.yml ps
 curl http://localhost:4173/api/health
 ```
 
 Arrêter :
 
 ```bash
-docker compose down
+docker compose -f docker-compose.yml -f docker-compose.dev.yml down
 ```
 
 Pour supprimer aussi les données PostgreSQL :
 
 ```bash
-docker compose down -v
+docker compose -f docker-compose.yml -f docker-compose.dev.yml down -v
 ```
 
-Le frontend et le backend sont servis ensemble par le conteneur `app`. PostgreSQL utilise un volume persistant `oodo-postgres`.
+Pour la production, utiliser uniquement `docker-compose.yml` (voir
+`PRODUCTION.md`). Son port web est lié à `127.0.0.1:8080` pour être placé
+derrière le reverse proxy TLS de l’hôte; PostgreSQL n’a aucun port publié.
+PostgreSQL utilise le volume persistant `oodo-postgres`.
 
 ## Démarrage local sans Docker
 
@@ -56,7 +61,11 @@ Créer un fichier `.env` à la racine (non committé, présent dans `.gitignore`
 
 ```bash
 PORT=4173
-DATABASE_URL=postgresql://oodo:oodo@localhost:5432/oodo
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=oodo
+PGUSER=oodo_app
+PGPASSWORD_FILE=./secrets/db_app_password
 JWT_SECRET=<votre-secret-jwt-min-32-caracteres>
 JWT_REFRESH_SECRET=<votre-secret-refresh-min-32-caracteres>
 JWT_ACCESS_EXPIRES_IN=15m
@@ -65,7 +74,13 @@ CORS_ORIGIN=*
 NODE_ENV=development
 ```
 
-**En production**, `JWT_SECRET` et `JWT_REFRESH_SECRET` sont obligatoires (≥ 32 caractères, non connus par défaut), et `CORS_ORIGIN` doit lister les domaines autorisés (pas de `*`). Le serveur refuse de démarrer si la configuration est invalide.
+Pour `npm run dev`, les paramètres `PG*` doivent pointer sur votre PostgreSQL
+local; `PGPASSWORD_FILE` désigne le fichier du mot de passe du rôle applicatif.
+**En production**, les secrets sont fournis au conteneur via des fichiers Docker
+dans `secrets/` (jamais dans `.env`); `JWT_SECRET` et `JWT_REFRESH_SECRET`
+doivent être distincts, uniques et ≥ 32 caractères. `CORS_ORIGIN` doit lister
+les domaines autorisés (pas de `*`). Le serveur refuse de démarrer si la
+configuration est invalide.
 
 ## Sécurité
 
@@ -101,6 +116,26 @@ Le dispositif de sécurité est détaillé dans `SECURITY.md` :
 | `PUT` | `/api/collections/:collection/:id` | Mettre à jour un document | Oui (selon propriété) |
 
 La migration PostgreSQL est lancée automatiquement au démarrage Docker. L’inscription et la connexion utilisent le téléphone et un mot de passe (8 caractères minimum). Les commandes sont enregistrées dans PostgreSQL et associées au compte connecté.
+
+## Gestion du stock
+
+Le stock physique (`stock`) est la quantité totale vérifiée. Le stock réservé
+(`reserved_stock`) correspond aux réservations actives; le stock disponible
+(`available_stock`) retire du stock physique les réservations et les unités déjà
+consommées. Les commandes concurrentes verrouillent les produits dans une
+transaction PostgreSQL avant de vérifier puis d’enregistrer leurs réservations,
+et les variantes sont additionnées par produit.
+
+Les réservations en attente de paiement expirent après 15 minutes. Un paiement
+confirmé retire cette échéance; les commandes à la livraison sont réservées sans
+expiration automatique. Une annulation avant expédition libère la réservation;
+l’expédition la consomme définitivement. Après expédition, une annulation ou un
+remboursement ne remet pas automatiquement l’article en stock. Un retour doit
+être physiquement vérifié puis ajouté explicitement à la quantité totale. Les
+stocks absents ou invalides dans les anciennes fiches ne sont pas vendables;
+aucune quantité par défaut n’est inventée. La migration échoue explicitement si
+la table des produits contient des stocks négatifs afin qu’ils soient rapprochés
+avec l’inventaire réel avant reprise.
 
 Les moyens Mobile Money et carte restent des choix enregistrés : aucun paiement réel n’est déclenché tant qu’un prestataire de paiement n’est pas configuré. Les commandes correspondantes restent en attente de paiement.
 

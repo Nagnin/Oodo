@@ -1,4 +1,4 @@
-FROM nginx:1.27-alpine
+FROM nginxinc/nginx-unprivileged:1.28-alpine
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY index.html /usr/share/nginx/html/index.html
