@@ -11,12 +11,17 @@ import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
 
 const app = express();
+app.set('trust proxy', true);
 const { Pool } = pg;
 const root = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(root, '../frontend');
 const port = Number(process.env.PORT || 4173);
 const pool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL })
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 30000,
+    })
   : null;
 
 /* -------------------- Configuration JWT obligatoire -------------------- */
@@ -57,10 +62,95 @@ function validateJwtConfig() {
 
 validateJwtConfig();
 
+async function auditLog(userId, action, resource, resourceId, req) {
+  if (!pool) return;
+  try {
+    const ip = req.ip || (req.headers['x-forwarded-for'] || '').split(',')[0]?.trim() || null;
+    await pool.query(
+      'INSERT INTO audit_logs (user_id, action, resource, resource_id, ip) VALUES ($1,$2,$3,$4,$5)',
+      [userId || null, action, resource || null, resourceId || null, ip]
+    );
+  } catch {
+    // ne pas faire échouer la requête principale si l'audit echoue
+  }
+}
+
+function logError(err, context) {
+  const errId = crypto.randomBytes(4).toString('hex');
+  if (process.env.NODE_ENV === 'production') {
+    console.error(JSON.stringify({ level: 'error', errId: errId, context: context, message: err.message, stack: err.stack }));
+  } else {
+    console.error('[' + errId + '] ' + context, err);
+  }
+  return errId;
+}
+
+/* -------------------- Headers de sécurité -------------------- */
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' https://fonts.googleapis.com; style-src 'self' https://fonts.googleapis.com; img-src 'self' data: https:; connect-src 'self'; font-src 'self' https://fonts.gstatic.com;");
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
 /* -------------------- CORS restreint -------------------- */
-const corsOrigin = process.env.CORS_ORIGIN || '*';
+const corsOriginRaw = process.env.CORS_ORIGIN;
+let corsOrigin = '*';
+if (process.env.NODE_ENV === 'production') {
+  if (!corsOriginRaw || corsOriginRaw.trim().length === 0) {
+    console.error('[FATAL] CORS_ORIGIN is required in production');
+    process.exit(1);
+  }
+  if (corsOriginRaw.trim() === '*') {
+    console.error('[FATAL] CORS_ORIGIN must not be "*" in production');
+    process.exit(1);
+  }
+  corsOrigin = corsOriginRaw.trim().split(',').map(o => o.trim());
+} else {
+  corsOrigin = corsOriginRaw ? corsOriginRaw.trim().split(',').map(o => o.trim()) : '*';
+}
 app.use(cors({ origin: corsOrigin, credentials: true }));
 app.use(express.json({ limit: '6mb' }));
+
+/* -------------------- Rate limiting général -------------------- */
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Trop de requêtes. Réessayez plus tard.' },
+});
+const mutationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Trop de modifications. Réessayez plus tard.' },
+});
+
+app.use('/api', apiLimiter);
+
+/* -------------------- Sanitisation du corps des requêtes -------------------- */
+function sanitizeValue(v) {
+  if (typeof v === 'string') return sanitizeString(v);
+  if (Array.isArray(v)) return v.map(sanitizeValue);
+  if (v !== null && typeof v === 'object') {
+    const out = {};
+    for (const k of Object.keys(v)) out[k] = sanitizeValue(v[k]);
+    return out;
+  }
+  return v;
+}
+app.use('/api', (req, _res, next) => {
+  if (req.body && (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE')) {
+    req.body = sanitizeValue(req.body);
+  }
+  next();
+});
 
 /* -------------------- Rate limiting sur l'auth -------------------- */
 const authLimiter = rateLimit({
@@ -74,6 +164,12 @@ const authLimiter = rateLimit({
 /* -------------------- Utilitaires JWT -------------------- */
 function generateJti() {
   return crypto.randomBytes(16).toString('hex');
+}
+
+function sanitizeString(value, max = 500) {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  return str.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '').slice(0, max);
 }
 
 function hashToken(token) {
@@ -298,8 +394,9 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
     await storeRefreshToken(refreshJti, user.id, hashToken(refreshToken), refreshExpiresAt);
     res.status(201).json({ token: accessToken, refreshToken, user });
+    await auditLog(user.id, 'register', 'users', user.id, req);
   } catch (error) {
-    console.error(error);
+    logError(error, "api");
     res.status(500).json({ error: 'Impossible de créer le compte' });
   }
 });
@@ -335,9 +432,10 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
   await storeRefreshToken(refreshJti, safeUser.id, hashToken(refreshToken), refreshExpiresAt);
   res.json({ token: accessToken, refreshToken, user: safeUser });
-});
+    await auditLog(safeUser.id, 'login', 'users', safeUser.id, req);
+  });
 
-app.post('/api/auth/logout', authRequired, async (req, res) => {
+app.post('/api/auth/logout', authRequired, mutationLimiter, async (req, res) => {
   if (req.tokenJti) {
     await revokeToken(req.tokenJti, req.user.sub, 'logout');
   }
@@ -352,14 +450,15 @@ app.post('/api/auth/logout', authRequired, async (req, res) => {
     }
   }
   res.json({ message: 'Déconnecté avec succès' });
-});
+    await auditLog(req.user.sub, 'logout', 'users', req.user.sub, req);
+  });
 
-app.post('/api/auth/logout-all', authRequired, async (req, res) => {
+app.post('/api/auth/logout-all', authRequired, mutationLimiter, async (req, res) => {
   await revokeAllUserTokens(req.user.sub);
   res.json({ message: 'Toutes les sessions ont été révoquées' });
 });
 
-app.post('/api/auth/refresh', async (req, res) => {
+app.post('/api/auth/refresh', mutationLimiter, async (req, res) => {
   const { refreshToken } = req.body || {};
   if (!refreshToken) return res.status(400).json({ error: 'Refresh token requis' });
   let payload;
@@ -406,7 +505,7 @@ app.get('/api/products', async (req, res) => {
   res.json(result.rows);
 });
 
-app.post('/api/products', authRequired, requireRole('vendor', 'admin'), async (req, res) => {
+app.post('/api/products', authRequired, requireRole('vendor', 'admin'), mutationLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const { id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data } = req.body;
   if (!name?.trim() || !category || price == null) return res.status(400).json({ error: 'Produit incomplet' });
@@ -448,7 +547,8 @@ app.post('/api/products', authRequired, requireRole('vendor', 'admin'), async (r
     [productId, targetShopId, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', stock || 0, data || {}]
   );
   res.status(201).json(result.rows[0]);
-});
+    await auditLog(req.user.sub, 'product_upsert', 'products', productId, req);
+  });
 
 async function ownedShopIds(userId) {
   const result = await pool.query(
@@ -459,7 +559,7 @@ async function ownedShopIds(userId) {
   return result.rows.map(row => row.id);
 }
 
-app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
+app.put('/api/collections/:collection/:id', authRequired, mutationLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
   const id = String(req.params.id);
@@ -538,7 +638,8 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
     [collection, id, JSON.stringify(doc)]
   );
   res.json(result.rows[0].doc);
-});
+    await auditLog(req.user.sub, 'collection_upsert', collection, id, req);
+  });
 
 app.get('/api/collections/:collection', async (req, res) => {
   if (!pool) return res.json([]);
@@ -709,7 +810,7 @@ async function loadSoldQuantities(client, ids) {
   return sold;
 }
 
-app.post('/api/orders', authRequired, async (req, res) => {
+app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const order = req.body || {};
   const itemsInput = Array.isArray(order.items) ? order.items : [];
@@ -918,9 +1019,10 @@ app.post('/api/orders', authRequired, async (req, res) => {
     }
     await client.query('COMMIT');
     res.status(201).json(result.rows[0]);
+    await auditLog(req.user.sub, 'order_create', 'orders', oid, req);
   } catch (error) {
     await client.query('ROLLBACK');
-    console.error(error);
+    logError(error, "api");
     res.status(500).json({ error: 'Impossible d’enregistrer la commande' });
   } finally {
     client.release();
@@ -955,7 +1057,7 @@ app.get('/api/carts/me', authRequired, async (req, res) => {
   res.json({ items: result.rows[0]?.items || [] });
 });
 
-app.put('/api/carts/me', authRequired, async (req, res) => {
+app.put('/api/carts/me', authRequired, mutationLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   if (!Array.isArray(req.body.items)) return res.status(400).json({ error: 'items doit être un tableau' });
   const normalized = [];
