@@ -859,14 +859,14 @@ R.panier=()=>{const c=calc();const body=!c.lines.length?empty('cart','Votre pani
 <div class="note" style="margin-top:12px">${ic('gift')} Vous gagnerez <b>${c.pts} points fidélité</b> avec cette commande.</div><a class="btn block" style="margin-top:14px" href="#commande">Passer la commande</a></div></aside></div>`;
 return phead([['Panier']],'Mon panier','panier','')+page(body)};
 /* ---------- checkout ---------- */
-const PAYS=[['Orange Money','Paiement par Orange Money','orangeMoney'],['MTN MoMo','Paiement par MTN Mobile Money','mtnMoney'],['Moov Money','Paiement par Moov Money','moovMoney'],['Wave','Paiement par Wave'],['Carte bancaire','Visa ou Mastercard'],['À la livraison','Espèces, selon éligibilité (commandes jusqu\'à 100 000 FCFA)']];
+const PAYS=[['Orange Money','Paiement par Orange Money','orangeMoney'],['MTN MoMo','Paiement par MTN Mobile Money','mtnMoney'],['Moov Money','Paiement par Moov Money','moovMoney'],['Wave','Paiement par Wave'],['À la livraison','Espèces, selon éligibilité (commandes jusqu\'à 100 000 FCFA)']];
 R.commande=()=>{const c=calc();if(!c.lines.length)return R.panier();const s=C.step;
 const stp=['Adresse','Livraison','Paiement'].map((t,i)=>`<div class="${s===i+1?'on':s>i+1?'done':''}">${s>i+1?ic('check'):i+1}<span>${t}</span></div>`).join('');let b='';
 if(s===1)b=`<h3>Adresse de livraison</h3><form data-form="c1"><div class="two-f"><div><label class="lab" for="cn">Nom complet</label><input class="inp" id="cn" name="nom" value="${esc(C.nom||S.user?.name||'')}" required></div><div><label class="lab" for="ct">Téléphone (+225)</label><input class="inp" id="ct" name="tel" inputmode="tel" placeholder="07 08 09 10 11" value="${esc(C.tel||S.user?.tel||'')}" required></div>
 <div><label class="lab" for="cc">Commune / ville</label><select class="inp" id="cc" name="commune"><optgroup label="Abidjan">${COMM.map(x=>`<option ${C.commune===x?'selected':''}>${x}</option>`).join('')}</optgroup><optgroup label="Autres villes">${VILLES.map(x=>`<option ${C.commune===x?'selected':''}>${x}</option>`).join('')}</optgroup></select></div><div><label class="lab" for="cq">Quartier</label><input class="inp" id="cq" name="quartier" placeholder="Ex. Riviera 3" value="${esc(C.quartier)}" required></div></div>
 <label class="lab" for="cp">Précisions pour le livreur</label><textarea class="inp" id="cp" name="prec" placeholder="Repère, étage, portail...">${esc(C.prec)}</textarea><div class="err" id="e1"></div><button class="btn" style="margin-top:14px">Continuer ${ic('arrow')}</button></form>`;
 if(s===2)b=`<h3>Mode de livraison</h3><form data-form="c2"><div class="opts">${[['domicile','Livraison à domicile','24 à 72 h',feeFor0('domicile',c)],['relais','Point relais','Retrait sous 48 h',feeFor0('relais',c)],['retrait','Retrait chez le vendeur','Gratuit, selon disponibilité',0]].map(o=>`<label class="optc"><input type="radio" name="mode" value="${o[0]}" ${C.mode===o[0]?'checked':''}><div><b>${o[1]}</b><span class="mut">${o[2]}</span></div><b style="margin-left:auto">${o[3]?fmt(o[3]):'Gratuit'}</b></label>`).join('')}</div><div style="display:flex;gap:10px;margin-top:14px"><button type="button" class="btn ghost" data-act="back">Retour</button><button class="btn">Continuer ${ic('arrow')}</button></div></form>`;
-if(s===3)b=`<h3>Paiement</h3><form data-form="c3"><div class="opts">${PAYS.map(o=>`<label class="optc"><input type="radio" name="pay" value="${o[0]}" ${C.pay===o[0]?'checked':''}>${o[2]?brandLogo(o[2],'payment-brand'):''}<div><b>${o[0]}</b><span class="mut">${o[1]}</span></div></label>`).join('')}</div><label class="lab" for="cm">Numéro Mobile Money (facultatif)</label><input class="inp" id="cm" name="momo" inputmode="tel" placeholder="07 08 09 10 11" value="${esc(C.momo||C.tel)}"><div class="note" style="margin-top:12px">${ic('lock')} La commande sera enregistrée. Aucun paiement Mobile Money ou carte n’est déclenché pour le moment.</div><div class="err" id="e3"></div><div style="display:flex;gap:10px;margin-top:14px"><button type="button" class="btn ghost" data-act="back">Retour</button><button class="btn">Enregistrer la commande · ${fmt(c.total)}</button></div></form>`;
+if(s===3)b=`<h3>Paiement</h3><form data-form="c3"><div class="opts">${PAYS.map(o=>`<label class="optc"><input type="radio" name="pay" value="${o[0]}" ${C.pay===o[0]?'checked':''}>${o[2]?brandLogo(o[2],'payment-brand'):''}<div><b>${o[0]}</b><span class="mut">${o[1]}</span></div></label>`).join('')}</div><label class="lab" for="cm">Numéro Mobile Money (facultatif)</label><input class="inp" id="cm" name="momo" inputmode="tel" placeholder="07 08 09 10 11" value="${esc(C.momo||C.tel)}"><div class="note" style="margin-top:12px">${ic('lock')} Le paiement sécurisé sera lancé après l’enregistrement de la commande. Il doit être confirmé par le prestataire.</div><div class="err" id="e3"></div><div style="display:flex;gap:10px;margin-top:14px"><button type="button" class="btn ghost" data-act="back">Retour</button><button class="btn">Enregistrer la commande · ${fmt(c.total)}</button></div></form>`;
 return phead([['Panier','panier'],['Commande']],'Finaliser ma commande','commande')+page(`<div class="cols r"><div><div class="steps">${stp}</div><div class="panel">${b}</div></div><aside class="stick"><div class="panel"><h3>Votre commande</h3>${c.lines.map(l=>`<div class="sum"><span>${l.q} × ${esc(l.p.name)}</span><span>${fmt(l.p.price*l.q)}</span></div>`).join('')}${c.verFee?`<div class="sum"><span>Vérification Oodo</span><b>${fmt(c.verFee)}</b></div>`:''}<div class="sum"><span>Livraison</span><b>${c.ship?fmt(c.ship):'Offerte'}</b></div>${c.d?`<div class="sum"><span>Remise</span><b class="or">-${fmt(c.d)}</b></div>`:''}<div class="sum t"><span>Total</span><span>${fmt(c.total)}</span></div></div></aside></div>`)};
 function feeFor0(m,c){const o=C.mode;C.mode=m;const f=Object.values(c.groups).reduce((a,ls)=>a+feeFor(ls),0);C.mode=o;return f}
 R.confirmation=()=>{const o=S.orders[0];if(!o||!S.justOrdered)return R.accueil();return phead([['Confirmation']],'Commande confirmée','confirmée')+page(`<div class="panel" style="max-width:640px;margin:auto;text-align:center"><div style="color:var(--green)">${ic('shield')}</div><h2 style="margin:8px 0">Merci pour votre commande !</h2><p>Numéro de commande : <b>${o.id}</b></p><p class="mut">Un SMS de confirmation a été envoyé. Vous gagnez <b>${o.pts||0} points</b> fidélité.</p><div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><a class="btn" href="#compte-commande-${o.id}">Suivre ma commande</a><a class="btn ghost" href="#accueil">Continuer mes achats</a></div></div>`)};
@@ -1013,16 +1013,23 @@ const myShop=()=>S.user?.shop||'techzone';
 const vst=v=>v.rate?stars(v.rate):'<span class="pill">Nouvelle boutique</span>';
 function ordersOf(list){const m={};list.forEach(s=>(m[s.orderId]=m[s.orderId]||[]).push(s));return Object.entries(m).map(([id,ss])=>({id,ss,at:Math.max(...ss.map(x=>x.createdAt)),total:ss.reduce((a,x)=>a+x.total,0)})).sort((a,b)=>b.at-a.at)}
 async function syncApiData(){
- const [orders,shops,products,reviews,sales]=await Promise.all([
+ const basic=await Promise.all([
   apiRequest('/orders'),
   apiRequest('/collections/shops'),
   apiRequest('/collections/products'),
   apiRequest('/collections/reviews'),
   apiRequest('/collections/sales')
  ]);
+ const role=S.user?.role;
+ const typedCollections=role==='admin'?['ledger','deliveries','verifications','campaigns']:role==='vendor'?['deliveries','campaigns']:['deliveries','verifications'];
+ const typed=await Promise.all(typedCollections.map(name=>apiRequest('/collections/'+name)));
+ const[orders,shops,products,reviews,sales]=basic;
  DATA.shops=shops;DATA.products=products;DATA.reviews=reviews;
  DATA.sales=sales.length?sales:orders.flatMap(order=>order.data?.sales||[]);
- DATA.verifications=orders.flatMap(order=>order.data?.verifications||[]);
+ ['ledger','deliveries','verifications','campaigns'].forEach(name=>{
+  const index=typedCollections.indexOf(name);
+  DATA[name]=index<0?[]:typed[index];
+ });
  S.local.sales=DATA.sales;S.local.shops=DATA.shops;S.local.products=DATA.products;S.local.reviews=DATA.reviews;
  rebuild();save();afterData();
 }
@@ -1042,18 +1049,13 @@ async function syncApiData(){
   console.error('Session Oodo invalide:',error);
  }
 })();
-async function saleAct(id,act,actor){let createDeliveryLater=false;const s=DATA.sales.find(x=>x.id===id);if(!s)return;const n={...s,hist:[...s.hist]};
-const mv=(st,es,by)=>{n.status=st;if(es)n.escrow=es;n.hist.push({s:st,e:n.escrow,t:Date.now(),by})};const cod=isCod(s);
-if(act==='prepare'&&s.status==='paid')mv('preparing',null,'Vendeur');
-else if(act==='ship'&&s.status==='preparing'){if(DATA.verifications.some(v=>v.saleId===s.id&&!['verified','failed_accepted'].includes(v.status))){toast('La vérification Oodo doit être terminée, ou acceptée par l\'acheteur, avant l\'expédition.');return}mv('shipped',null,'Vendeur');createDeliveryLater=true}
-else if(act==='cancel'&&(s.status==='paid'||s.status==='preparing'))mv('cancelled',cod?'none':'refunded',actor);
-else if(act==='confirm'&&s.status==='shipped')mv('delivered','released','Acheteur');
-else if(act==='acceptfail'&&s.status!=='cancelled'){for(const v of DATA.verifications.filter(x=>x.saleId===s.id&&x.status==='failed'))await put('verifications',{...v,status:'failed_accepted'});await syncLedger(s.id);toast('Produit accepté : le vendeur peut l\'expédier');return}
-else if(act==='dispute'&&(s.status==='shipped'||(s.status==='delivered'&&Date.now()-s.hist[s.hist.length-1].t<7*864e5)))mv('dispute',s.escrow==='released'?'released':(cod?s.escrow:'frozen'),'Acheteur');
-else if(act==='refund'&&s.status==='dispute')mv('refunded',cod?'none':'refunded','Oodo');
-else if(act==='release'&&s.status==='dispute')mv('delivered','released','Oodo');
-else{toast('Action impossible à ce stade.');return}
-if(await put('sales',n)){if(createDeliveryLater)await createDelivery(n);if(act==='confirm'){const d=DATA.deliveries.find(x=>x.saleId===n.id);if(d&&d.status!=='livrée')await put('deliveries',{...d,status:'livrée',history:[...d.history,{s:'livrée',t:Date.now()}]})}await syncLedger(n.id);toast('Statut mis à jour')}}
+async function saleAct(id,act){
+ try{
+  await apiRequest('/sales/'+encodeURIComponent(id)+'/actions',{method:'POST',body:JSON.stringify({action:act})});
+  await syncApiData();
+  toast(act==='acceptfail'?'Produit accepté : le vendeur peut l’expédier':'Statut mis à jour');
+ }catch(error){toast(error.message||'Action impossible')}
+}
 const btn=(id,a,l,c='ghost')=>`<button class="btn sm ${c}" data-sale="${id}|${a}">${l}</button>`;
 function buyerActs(s){const a=[];if(s.status==='paid'||s.status==='preparing')a.push(btn(s.id,'cancel','Annuler la commande'));if(s.status==='shipped')a.push(btn(s.id,'confirm','Confirmer la réception','')+btn(s.id,'dispute','Signaler un problème'));if(s.status==='delivered'&&Date.now()-s.hist[s.hist.length-1].t<7*864e5)a.push(btn(s.id,'dispute','Demander un retour'));return a.join(' ')}
 function saleBlock(s,role){const v=vBy(s.vendor);return `<div class="panel" style="margin-bottom:14px"><div class="bar"><b>${ic('store')} ${esc(s.vendorName)}</b><span>${spill(s.status)} ${epill(s.escrow)}</span></div>
@@ -1072,7 +1074,7 @@ function orderPage(id){const ss=mySales().filter(s=>s.orderId===id);if(!ss.lengt
 R['compte-fidelite']=()=>accWrap('compte-fidelite','Points fidélité',`<div class="panel"><div class="kpi" style="grid-template-columns:repeat(3,1fr)"><div><small>Solde</small><b>${points()} pts</b></div><div><small>Valeur</small><b>${fmt(points()*10)}</b></div><div><small>Niveau</small><b>${points()>=1000?'Or':points()>=300?'Argent':'Bronze'}</b></div></div><p>Les points sont crédités à la livraison confirmée : 1 point par tranche de 1 000 FCFA d'achat.</p><a class="btn" href="#fidelite">Comment ça marche</a></div>`);
 R['compte-avis']=()=>{const items=[];mySales().filter(s=>s.status==='delivered').forEach(s=>s.items.forEach(i=>{if(!DATA.reviews.some(r=>r.id===i.id+'-'+myId()))items.push(i)}));
 return accWrap('compte-avis','Avis à laisser',`<div class="panel">${items.map(i=>{const p=P(i.id);return `<div class="line"><div class="im">${p?pim(p):''}</div><div><b>${esc(i.name)}</b><div class="mut">Reçu</div></div><a class="btn sm" href="#produit-${i.id}">Donner mon avis</a></div>`}).join('')||'<p>Aucun produit à évaluer pour le moment.</p>'}<p class="note">Seuls les acheteurs ayant reçu le produit peuvent laisser un avis.</p></div>`)};
-R.confirmation=()=>{const ss=DATA.sales.filter(s=>s.orderId===S.lastOrder);if(!ss.length)return R.accueil();const pending=ss.some(s=>s.status==='pending');return phead([['Confirmation']],'Commande enregistrée','confirmée')+page(`<div class="panel" style="max-width:640px;margin:auto;text-align:center"><div style="color:var(--green)">${ic('check')}</div><h2 style="margin:8px 0">Merci pour votre commande !</h2><p>Numéro de commande : <b>${S.lastOrder}</b></p><p class="mut">${pending?'Votre commande est enregistrée, mais aucun paiement n’a été effectué. Le paiement devra être confirmé séparément.':'Votre commande est enregistrée et le paiement est prévu à la livraison.'}</p><div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><a class="btn" href="#compte-commande-${S.lastOrder}">Suivre ma commande</a><a class="btn ghost" href="#accueil">Continuer mes achats</a></div></div>`)};
+R.confirmation=()=>{const ss=DATA.sales.filter(s=>s.orderId===S.lastOrder);if(!ss.length)return R.accueil();const pending=ss.some(s=>s.status==='pending');return phead([['Confirmation']],'Commande enregistrée','confirmée')+page(`<div class="panel" style="max-width:640px;margin:auto;text-align:center"><div style="color:var(--green)">${ic('check')}</div><h2 style="margin:8px 0">Merci pour votre commande !</h2><p>Numéro de commande : <b>${S.lastOrder}</b></p><p class="mut">${pending?'Votre commande est enregistrée et attend la confirmation du paiement.':'Votre commande est enregistrée et le paiement est prévu à la livraison.'}</p>${S.paymentMessage?`<p class="note">${esc(S.paymentMessage)}</p>`:''}${pending&&S.paymentMessage?.startsWith('La commande est enregistrée')?`<button class="btn" data-retry-payment="${esc(S.lastOrder)}">Réessayer le paiement</button>`:''}<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px"><a class="btn ghost" href="#compte-commande-${S.lastOrder}">Suivre ma commande</a><a class="btn ghost" href="#accueil">Continuer mes achats</a></div></div>`)};
 /* avis produit */
 function reviewsHtml(p){const rv=DATA.reviews.filter(r=>r.product===p.id).sort((a,b)=>b.createdAt-a.createdAt);
 const can=S.user&&mySales().some(s=>s.status==='delivered'&&s.items.some(i=>i.id===p.id))&&!rv.some(r=>r.buyer===myId());
@@ -1136,25 +1138,7 @@ ${v.status==='failed'&&(s.status==='paid'||s.status==='preparing')?`<div style="
 <small class="mut" style="display:block;margin-top:6px">La vérification n'est pas une garantie absolue contre les défauts.</small></div>`).join('')}
 function verMini(s){const vs=DATA.verifications.filter(v=>v.saleId===s.id);return vs.length?'<br>'+vs.map(v=>vpill(v.status)).join(' '):''}
 function dvBlock(s){const d=DATA.deliveries.find(x=>x.saleId===s.id);return d?`<div class="note" style="margin:8px 0">${ic('truck')} Livraison ${esc(d.partnerName)} : <b>${d.status}</b>${d.attempts>1?' · tentative '+d.attempts:''}</div>`:''}
-/* livraison : création et suivi */
-async function createDelivery(s){const C0=C.mode,C1=C.commune;C.mode=s.mode;C.commune=s.commune;const q=quoteShip(s.items.map(i=>({p:P(i.id)||{cat:i.cat}})));C.mode=C0;C.commune=C1;
-await put('deliveries',{id:s.id,saleId:s.id,orderId:s.orderId,vendor:s.vendor,partner:q.partner?q.partner.id:'',partnerName:q.partner?q.partner.n:'Retrait chez le vendeur',zone:q.zone,size:q.size,fee:s.ship,cost:s.shipCost??q.cost,status:'en transit',attempts:1,incidents:[],history:[{s:'en transit',t:Date.now()}],createdAt:Date.now()})}
-async function dvAct(id,act){const d=DATA.deliveries.find(x=>x.id===id);if(!d)return;const n={...d,history:[...d.history],incidents:[...d.incidents]};const add=s=>{n.status=s;n.history.push({s,t:Date.now()})};
-if(act==='done'&&d.status==='en transit')add('livrée');
-else if(act==='fail'&&d.status==='en transit'){add('échec');n.incidents.push({t:Date.now(),note:'Livraison échouée',extra:cfg().incidentCost})}
-else if(act==='retry'&&d.status==='échec'){add('en transit');n.attempts++}
-else if(act==='return'&&d.status==='échec')add('retour au vendeur');
-else{toast('Action impossible à ce stade.');return}
-if(await put('deliveries',n)){await syncLedger(d.saleId);toast('Livraison mise à jour')}}
-/* journal comptable : écritures idempotentes (identifiant déterministe, jamais de double prélèvement) */
-function entriesFor(s){const E=[],b={saleId:s.id,orderId:s.orderId,vendor:s.vendor,cat:s.cat||''};const dv=DATA.deliveries.find(d=>d.saleId===s.id),refunded=s.status==='refunded';
-const rel=s.hist.find(h=>h.e==='released');
-if(rel)E.push({...b,id:'commission-'+s.id,type:'commission',amount:s.commission,status:refunded?'cancelled':'booked',t:rel.t});
-if(dv){E.push({...b,id:'dfee-'+s.id,type:'delivery_fee',amount:s.ship,status:refunded?'cancelled':'booked',t:dv.createdAt});
-E.push({...b,id:'dcost-'+s.id,type:'delivery_cost',amount:dv.cost+dv.incidents.reduce((a,i)=>a+i.extra,0),status:'booked',t:dv.createdAt})}
-DATA.verifications.filter(v=>v.saleId===s.id&&['verified','failed','failed_accepted'].includes(v.status)).forEach(v=>E.push({...b,id:'verif-'+v.id,type:'verification',amount:v.fee,status:'booked',t:v.report?v.report.t:Date.now()}));
-return E}
-async function syncLedger(saleId){const s=DATA.sales.find(x=>x.id===saleId);if(!s)return;for(const e of entriesFor(s)){const ex=DATA.ledger.find(x=>x.id===e.id);if(!ex||ex.amount!==e.amount||ex.status!==e.status||ex.type!==e.type)await put('ledger',e)}}
+async function dvAct(id,act){try{await apiRequest('/deliveries/'+encodeURIComponent(id)+'/actions',{method:'POST',body:JSON.stringify({action:act})});await syncApiData();toast('Livraison mise à jour')}catch(error){toast(error.message||'Mise à jour impossible')}}
 const retainedVer=s=>DATA.verifications.filter(v=>v.saleId===s.id&&['verified','failed','failed_accepted'].includes(v.status)).reduce((a,v)=>a+v.fee,0);
 const refundOf=s=>(s.status==='refunded'||(s.status==='cancelled'&&s.escrow==='refunded'))?Math.max(0,s.total-retainedVer(s)):0;
 /* publicité sponsorisée */
@@ -1176,7 +1160,7 @@ const remain=c=>{const ms=c.end-Date.now();if(ms<=0)return 'Terminée';const d=M
 function clickX(g){let el;
 if(el=g('[data-ad]')){adTrack(el.dataset.ad,'clk');return false}
 if(el=g('[data-dv]')){const[a,b]=el.dataset.dv.split('|');dvAct(a,b);return true}
-if(el=g('[data-vs]')){const[a,b]=el.dataset.vs.split('|');if(!ADMIN)return true;const v=DATA.verifications.find(x=>x.id===a);if(v&&b==='start'&&v.status==='requested')put('verifications',{...v,status:'in_progress'}).then(()=>toast('Vérification démarrée'));return true}
+if(el=g('[data-vs]')){const[a,b]=el.dataset.vs.split('|');if(!ADMIN)return true;apiRequest('/verifications/'+encodeURIComponent(a)+'/actions',{method:'POST',body:JSON.stringify({action:b})}).then(async()=>{await syncApiData();toast('Vérification démarrée')}).catch(error=>toast(error.message));return true}
 if(el=g('[data-adx]')){const[a,b]=el.dataset.adx.split('|');const c=DATA.campaigns.find(x=>x.id===a);if(c&&b==='cancel'&&adState(c)!=='expired')put('campaigns',{...c,status:'cancelled'}).then(()=>toast('Campagne annulée'));return true}
 return false}
 function changeX(t){if(t.dataset.ver){const[id,o]=t.dataset.ver.split('|');const l=S.cart.find(x=>x.id===id&&x.opt===o);if(l){l.ver=t.checked;save();render(1)}return true}
@@ -1187,11 +1171,9 @@ if(k==='cfgrates'){if(!ADMIN)return true;const c=cfg();put('config',{...c,id:'ma
 if(k==='cfgship'){if(!ADMIN)return true;const c=cfg(),t={};['abidjan','interieur'].forEach(z=>{t[z]={};['small','medium','large'].forEach(s=>t[z][s]=[+d[z+'_'+s+'_f'],+d[z+'_'+s+'_c']])});
 const ps=c.partners.map(p=>({...p,active:d['act_'+p.id]==='on',factor:+d['fac_'+p.id]||1}));put('config',{...c,id:'main',tariffs:t,partners:ps}).then(o=>o&&toast('Tarifs de livraison enregistrés'));return true}
 if(k==='vreport'){if(!ADMIN)return true;const v=DATA.verifications.find(x=>x.id===d.vid);if(!v)return true;const items=VCHK[v.cat].map((l,i)=>({label:l,ok:d['c'+i]==='ok'}));const ok=items.every(i=>i.ok);
-put('verifications',{...v,status:ok?'verified':'failed',report:{agent:d.agent.trim(),note:(d.note||'').trim(),items,t:Date.now()}}).then(async o=>{if(o){await syncLedger(v.saleId);toast(ok?'Produit vérifié':'Vérification échouée : l\'acheteur est informé')}});return true}
+apiRequest('/verifications/'+encodeURIComponent(v.id)+'/actions',{method:'POST',body:JSON.stringify({action:'report',agent:d.agent,note:d.note||'',items})}).then(async()=>{await syncApiData();toast(ok?'Produit vérifié':'Vérification échouée : l\'acheteur est informé')}).catch(error=>toast(error.message));return true}
 if(k==='adnew'){const p=P(d.product);if(!p||p.v!==myShop())return true;if(DATA.campaigns.some(c=>c.product===p.id&&(c.status==='awaiting_payment'||adState(c)==='active'))){toast('Ce produit a déjà une campagne en cours.');return true}
-put('campaigns',{id:'AD-'+Date.now().toString(36).toUpperCase(),vendor:myShop(),product:p.id,productName:p.name,days:+d.days,price:cfg().ads[d.days],status:'awaiting_payment',createdAt:Date.now()}).then(o=>o&&toast('Campagne créée : payez pour l\'activer'));return true}
-if(k==='adpay'){const c=DATA.campaigns.find(x=>x.id===d.cid);if(!c||c.status!=='awaiting_payment')return true;if(!(d.num||'').trim()){toast('Indiquez le numéro de paiement.');return true}
-const now=Date.now();put('campaigns',{...c,status:'active',paidAt:now,start:now,end:now+c.days*864e5,op:d.op}).then(async o=>{if(o){const p=P(c.product);await put('ledger',{id:'ad-'+c.id,type:'ad',amount:c.price,status:'booked',vendor:c.vendor,cat:p?p.cat:'',saleId:'',orderId:'',t:now});toast('Paiement confirmé : campagne activée')}});return true}
+put('campaigns',{id:'AD-'+Date.now().toString(36).toUpperCase(),vendor:myShop(),product:p.id,productName:p.name,days:+d.days,price:cfg().ads[d.days],status:'awaiting_payment',createdAt:Date.now()}).then(o=>o&&toast('Campagne créée, en attente du paiement sécurisé'));return true}
 return false}
 </script>
 <script>
@@ -1203,25 +1185,28 @@ R['devenir-vendeur']=()=>phead([['Devenez vendeur']],'Vendez sur Oodo','Vendez',
 VS.push(['vendeur-publicite','Publicité','tag']);
 R['vendeur-publicite']=()=>{const c=cfg(),mine=DATA.campaigns.filter(x=>x.vendor===myShop()).sort((a,b)=>b.createdAt-a.createdAt),prods=PRODUCTS.filter(p=>p.v===myShop());
 return vWrap('vendeur-publicite','Publicité',`<form class="panel" data-form="adnew"><h3>Mettre en avant mon produit</h3><div class="two-f"><div><label class="lab" for="adp">Produit</label><select class="inp" id="adp" name="product">${prods.map(p=>`<option value="${p.id}">${esc(nm(p))}</option>`).join('')}</select></div><div><label class="lab" for="add">Durée</label><select class="inp" id="add" name="days">${[3,7,30].map(d=>`<option value="${d}">${d} jours · ${fmt(c.ads[d])}</option>`).join('')}</select></div></div><div class="note" style="margin-top:10px">Le paiement est demandé avant l'activation. La campagne démarre dès que le paiement est confirmé et s'arrête automatiquement à la fin de la durée. Votre annonce porte le badge « Sponsorisé ».</div><button class="btn" style="margin-top:12px" ${prods.length?'':'disabled'}>Créer la campagne</button></form>
-<h3 style="margin:16px 0 10px">Mes campagnes</h3><div class="panel tw">${mine.length?`<table><tr><th>Produit</th><th>Durée</th><th>Tarif</th><th>Statut</th><th>Temps restant</th><th>Impressions</th><th>Clics</th><th></th></tr>${mine.map(x=>{const s=adStats(x.id);return `<tr><td>${esc(x.productName)}</td><td>${x.days} j</td><td>${fmt(x.price)}</td><td>${adPill(x)}</td><td>${adState(x)==='active'?remain(x):'—'}</td><td>${s.imp}</td><td>${s.clk}</td><td>${x.status==='awaiting_payment'?`<form data-form="adpay" style="display:flex;gap:6px;flex-wrap:wrap"><input type="hidden" name="cid" value="${x.id}"><select class="inp" name="op" style="width:auto"><option>Orange Money</option><option>MTN MoMo</option><option>Moov Money</option><option>Wave</option></select><input class="inp" name="num" placeholder="07 08 09 10 11" style="width:130px" aria-label="Numéro de paiement"><button class="btn sm">Payer ${fmt(x.price)}</button></form><button class="btn sm ghost" data-adx="${x.id}|cancel" style="margin-top:6px">Annuler</button>`:''}</td></tr>`}).join('')}</table>`:'<p class="mut">Aucune campagne.</p>'}</div>`)};
+<h3 style="margin:16px 0 10px">Mes campagnes</h3><div class="panel tw">${mine.length?`<table><tr><th>Produit</th><th>Durée</th><th>Tarif</th><th>Statut</th><th>Temps restant</th><th>Impressions</th><th>Clics</th><th></th></tr>${mine.map(x=>{const s=adStats(x.id);return `<tr><td>${esc(x.productName)}</td><td>${x.days} j</td><td>${fmt(x.price)}</td><td>${adPill(x)}</td><td>${adState(x)==='active'?remain(x):'—'}</td><td>${s.imp}</td><td>${s.clk}</td><td>${x.status==='awaiting_payment'?`<span class="mut">Paiement sécurisé non encore relié aux campagnes</span> <button class="btn sm ghost" data-adx="${x.id}|cancel">Annuler</button>`:''}</td></tr>`}).join('')}</table>`:'<p class="mut">Aucune campagne.</p>'}</div>`)};
 /* administration */
 const ADMN=[['admin','Revenus','chart'],['admin-litiges','Litiges et retraits','shield'],['admin-livraison','Livraisons','truck'],['admin-verifications','Vérifications','check'],['admin-publicite','Publicité','tag'],['admin-config','Configuration','cog']];
 const admWrap=(r,t,inner)=>phead([['Administration','admin'],[t]],'Administration Oodo','Oodo','Revenus, livraisons, vérifications, publicité et configuration.')+`<div class="wrap page"><div class="vdash"><nav class="vside" aria-label="Administration">${ADMN.map(a=>`<a href="#${a[0]}" class="${a[0]===r?'on':''}">${nicon(a[2])}<span>${a[1]}</span></a>`).join('')}</nav><div class="vmain"><h2>${t}</h2>${inner}</div></div></div>`;
 const inP=t=>{if(ADM.period==='all')return true;return t>=Date.now()-(+ADM.period)*864e5};
 const TL={commission:'Commission',delivery_fee:'Livraison (facturée)',delivery_cost:'Coût logistique',verification:'Vérification',ad:'Publicité'};
-R.admin=()=>{const sales=DATA.sales.filter(s=>inP(s.createdAt)&&(!ADM.cat||s.cat===ADM.cat)&&(!ADM.vendor||s.vendor===ADM.vendor));
-const led=DATA.ledger.filter(e=>inP(e.t)&&(!ADM.cat||e.cat===ADM.cat)&&(!ADM.vendor||e.vendor===ADM.vendor));
-const sum=(t,st='booked')=>led.filter(e=>e.type===t&&e.status===st).reduce((a,e)=>a+e.amount,0);
-const com=sum('commission'),dfee=sum('delivery_fee'),dcost=sum('delivery_cost'),ver=sum('verification'),ad=sum('ad'),ca=com+dfee+ver+ad;
-const gmv=sales.filter(s=>!dead(s.status)).reduce((a,s)=>a+s.sub,0),rev=sales.filter(s=>s.escrow==='released'&&!isCod(s)).reduce((a,s)=>a+s.payout,0),refd=sales.reduce((a,s)=>a+refundOf(s),0),comC=sum('commission','cancelled');
-const sel=(k,opts)=>`<select class="inp" data-adm="${k}" style="width:auto" aria-label="Filtre">${opts.map(o=>`<option value="${o[0]}" ${ADM[k]===o[0]?'selected':''}>${o[1]}</option>`).join('')}</select>`;
-const jr=led.filter(e=>!ADM.type||e.type===ADM.type).sort((a,b)=>b.t-a.t);
-return admWrap('admin','Revenus',`<div class="bar" style="gap:8px;justify-content:flex-start">${sel('period',[['all','Toute la période'],['7','7 derniers jours'],['30','30 derniers jours']])}${sel('cat',[['','Toutes catégories'],...CATS.map(c=>[c.s,c.n+' '+c.n2])])}${sel('vendor',[['','Tous les vendeurs'],...VEND.map(v=>[v.id,v.n])])}${sel('type',[['','Tous types de revenus'],...Object.entries(TL).map(([k,v])=>[k,v])])}</div>
-<div class="kpi"><div><small>Commissions (${pctS(cfg().commissionRate)})</small><b>${fmt(com)}</b></div><div><small>Revenus livraison</small><b>${fmt(dfee)}</b></div><div><small>Revenus vérification</small><b>${fmt(ver)}</b></div><div><small>Revenus publicité</small><b>${fmt(ad)}</b></div></div>
-<div class="kpi"><div><small>Chiffre d'affaires Oodo</small><b>${fmt(ca)}</b></div><div><small>Coûts logistiques</small><b>${fmt(dcost)}</b></div><div><small>Marge réalisée</small><b>${fmt(ca-dcost)}</b></div><div><small>Transactions</small><b>${sales.filter(s=>!dead(s.status)).length}</b></div></div>
-<div class="kpi"><div><small>Volume des ventes (GMV)</small><b>${fmt(gmv)}</b></div><div><small>Reversé aux vendeurs</small><b>${fmt(rev)}</b></div><div><small>Remboursements</small><b>${fmt(refd)}</b></div><div><small>Commissions annulées</small><b>${fmt(comC)}</b></div></div>
-<div class="note">Le GMV est le volume brut des ventes : ce n'est pas le chiffre d'affaires d'Oodo, qui se compose des commissions, des frais de livraison facturés, des frais de vérification et de la publicité. Marge = chiffre d'affaires moins coûts logistiques.</div>
-<div class="panel tw" style="margin-top:14px"><h3>Journal des transactions</h3>${jr.length?`<table><tr><th>Date</th><th>Type</th><th>Référence</th><th>Boutique</th><th>Montant</th><th>État</th></tr>${jr.slice(0,100).map(e=>`<tr><td>${tfmt(e.t)}</td><td>${TL[e.type]}</td><td>${esc(e.orderId||e.id)}</td><td>${esc(vBy(e.vendor)?.n||e.vendor||'')}</td><td>${e.type==='delivery_cost'?'−':''}${fmt(e.amount)}</td><td><span class="pill ${e.status==='booked'?'ok':'ko'}">${e.status==='booked'?'Enregistré':'Annulé'}</span></td></tr>`).join('')}</table>`:'<p class="mut">Aucune écriture pour ces filtres.</p>'}</div>`)};
+R.admin=()=>{const sel=(k,opts)=>`<select class="inp" data-adm="${k}" style="width:auto" aria-label="Filtre">${opts.map(o=>`<option value="${o[0]}" ${ADM[k]===o[0]?'selected':''}>${o[1]}</option>`).join('')}</select>`;
+return admWrap('admin','Revenus',`<div class="bar" style="gap:8px;justify-content:flex-start">${sel('period',[['all','Toute la période'],['7','7 derniers jours'],['30','30 derniers jours'],['90','90 derniers jours']])}${sel('cat',[['','Toutes catégories'],...CATS.map(c=>[c.s,c.n+' '+c.n2])])}${sel('vendor',[['','Tous les vendeurs'],...VEND.map(v=>[v.id,v.n])])}${sel('type',[['','Tous types de revenus'],...Object.entries(TL).map(([k,v])=>[k,v])])}</div>
+<div id="admin-revenue-kpis" class="kpi"><div class="mut">Chargement des revenus…</div></div>
+<div class="note">Les revenus, les filtres et le GMV sont calculés par PostgreSQL. Le GMV est le volume brut des ventes; il ne représente pas le chiffre d’affaires d’Oodo.</div>
+<div class="panel tw" style="margin-top:14px"><h3>Journal des transactions</h3><div id="admin-ledger" class="mut">Chargement…</div></div>`)};
+async function loadAdminRevenue(){
+ const query=new URLSearchParams({period:ADM.period,category:ADM.cat,vendor:ADM.vendor,type:ADM.type});
+ try{
+  const data=await apiRequest('/admin/revenue?'+query.toString());
+  const target=$('#admin-revenue-kpis');if(!target)return;
+  target.innerHTML=`<div><small>Commissions</small><b>${fmt(data.commissions)}</b></div><div><small>Livraison facturée</small><b>${fmt(data.deliveryFees)}</b></div><div><small>Vérification / publicité</small><b>${fmt(data.verificationFees+data.adRevenue)}</b></div><div><small>Coûts logistiques</small><b>${fmt(data.logisticsCosts)}</b></div><div><small>Revenus Oodo</small><b>${fmt(data.revenue)}</b></div><div><small>Marge</small><b>${fmt(data.margin)}</b></div><div><small>GMV</small><b>${fmt(data.gmv)}</b></div><div><small>Transactions / remboursements</small><b>${data.transactions} / ${fmt(data.refunds)}</b></div>`;
+  const entries=(data.entries||[]).filter(entry=>TL[entry.type]);
+  const ledger=$('#admin-ledger');if(!ledger)return;
+  ledger.innerHTML=entries.length?`<table><tr><th>Date</th><th>Type</th><th>Référence</th><th>Boutique</th><th>Montant</th><th>État</th></tr>${entries.map(entry=>`<tr><td>${tfmt(entry.t)}</td><td>${TL[entry.type]}</td><td>${esc(entry.orderId||entry.id)}</td><td>${esc(vBy(entry.vendor)?.n||entry.vendor||'')}</td><td>${entry.type==='delivery_cost'?'−':''}${fmt(entry.amount)}</td><td><span class="pill ${entry.status==='booked'?'ok':'ko'}">${entry.status==='booked'?'Enregistré':'Annulé'}</span></td></tr>`).join('')}</table>`:'<p class="mut">Aucune écriture pour ces filtres.</p>';
+ }catch(error){const target=$('#admin-revenue-kpis');if(target)target.textContent=error.message}
+}
 R['admin-litiges']=()=>{const dis=DATA.sales.filter(x=>x.status==='dispute');return admWrap('admin-litiges','Litiges et retraits',`<div class="panel tw"><h3>Litiges et retours</h3>${dis.length?`<table><tr><th>Commande</th><th>Vendeur</th><th>Montant</th><th>Séquestre</th><th>Décision</th></tr>${dis.map(x=>`<tr><td>${x.orderId}</td><td>${esc(x.vendorName)}</td><td>${fmt(x.total)}</td><td>${epill(x.escrow)}</td><td>${btn(x.id,'refund','Rembourser l\'acheteur','')} ${btn(x.id,'release','Reverser au vendeur')}</td></tr>`).join('')}</table>`:'<p class="mut">Aucun litige.</p>'}</div><div class="panel tw" style="margin-top:14px"><h3>Demandes de retrait</h3>${DATA.payouts.length?`<table><tr><th>Boutique</th><th>Compte</th><th>Montant</th><th>Statut</th><th></th></tr>${DATA.payouts.map(p=>`<tr><td>${esc(vBy(p.vendor)?.n||p.vendor)}</td><td>${esc(p.op)}</td><td>${fmt(p.amount)}</td><td><span class="pill ${p.status==='payé'?'ok':'wa'}">${p.status}</span></td><td>${p.status==='demandé'?`<button class="btn sm" data-pay="${p.id}|payé">Marquer payé</button> <button class="btn sm ghost" data-pay="${p.id}|refusé">Refuser</button>`:''}</td></tr>`).join('')}</table>`:'<p class="mut">Aucune demande.</p>'}</div>`)};
 R['admin-livraison']=()=>{const c=cfg(),d=DATA.deliveries.slice().sort((a,b)=>b.createdAt-a.createdAt),tot=x=>x.cost+x.incidents.reduce((a,i)=>a+i.extra,0);
 return admWrap('admin-livraison','Livraisons',`<div class="kpi" style="grid-template-columns:repeat(4,1fr)"><div><small>Livraisons</small><b>${d.length}</b></div><div><small>En transit</small><b>${d.filter(x=>x.status==='en transit').length}</b></div><div><small>Échecs à traiter</small><b>${d.filter(x=>x.status==='échec').length}</b></div><div><small>Marge logistique</small><b>${fmt(d.reduce((a,x)=>a+x.fee-tot(x),0))}</b></div></div>
@@ -1288,6 +1273,7 @@ if(/^admin/.test(r)&&!ADMIN){toast('Espace réservé aux administrateurs.');loca
 if(r==='vendeur'||r.startsWith('vendeur-')){if(S.user&&S.user.role!=='vendeur'){toast('Espace réservé aux vendeurs.');location.hash='compte';return}}
 if(r!==cur&&!keep){C.step=1;if(r!=='connexion'&&r!=='inscription'){AUTH.step=1}}
 cur=r;document.body.classList.toggle('auth-route',r==='connexion');document.body.classList.toggle('promotions-route',r==='promotions');$('#hd').innerHTML=header(r);$('#ft').innerHTML=footer();$('#main').innerHTML=resolve(r);
+if(r==='admin'&&ADMIN)loadAdminRevenue();
 if($('#pgrid')){const s=$('[data-f=sort]');if(s)s.value=F.sort;refreshGrid()}
 if(!keep)window.scrollTo(0,0);tick()}
 function tick(){const cd=$('#cd');if(!cd)return;const d=Math.max(0,+cd.dataset.end-Date.now());const p=n=>String(n).padStart(2,'0');cd.innerHTML=`<b>${p(Math.floor(d/36e5))}</b><b>${p(Math.floor(d/6e4)%60)}</b><b>${p(Math.floor(d/1e3)%60)}</b>`}
@@ -1316,6 +1302,7 @@ if(el=g('.pgal .th button')){const i=$$('.pgal .th button').indexOf(el);$$('.pga
 if(el=g('[data-cq]')){const[id,o,d]=el.dataset.cq.split('|');const l=S.cart.find(x=>x.id===id&&x.opt===o);const nq=Math.max(1,l.q+ +d);if(nq>stockOf(P(id))){toast('Stock insuffisant pour ce produit');return}l.q=nq;save();counts();render(1);return}
 if(el=g('[data-crm]')){const[id,o]=el.dataset.crm.split('|');S.cart=S.cart.filter(x=>!(x.id===id&&x.opt===o));save();counts();render(1);return}
 if(el=g('[data-role]')){AUTH.role=el.dataset.role;render(1);return}
+if(el=g('[data-retry-payment]')){apiRequest('/orders/'+encodeURIComponent(el.dataset.retryPayment)+'/payments',{method:'POST',body:JSON.stringify({})}).then(payment=>{S.paymentMessage='En attente de confirmation du prestataire.';save();if(payment.checkoutUrl)location.assign(payment.checkoutUrl);else render(1)}).catch(error=>{S.paymentMessage='La commande est enregistrée, mais le paiement n’a pas pu être lancé : '+error.message;save();render(1)});return}
 if(el=g('[data-sale]')){const[a,b]=el.dataset.sale.split('|');if(b==='delp'){del('products',a);toast('Produit supprimé');return}saleAct(a,b,cur.startsWith('vendeur')?'Vendeur':'Acheteur');return}
 if(el=g('[data-pay]')){const[a,b]=el.dataset.pay.split('|');const p=DATA.payouts.find(x=>x.id===a);if(p)put('payouts',{...p,status:b}).then(()=>toast('Retrait '+b));return}
 if(el=g('[data-act]')){const a=el.dataset.act;e.preventDefault();
@@ -1362,7 +1349,12 @@ return{id:oid+'-'+vid,orderId:oid,buyer:myId(),buyerFirst:(C.nom||S.user.name).s
   const srvVer=((res&&res.data&&res.data.verifications)||[]);
   if(srvSales.length){DATA.sales.push(...srvSales);S.local.sales=DATA.sales}
   if(srvVer.length){DATA.verifications.push(...srvVer);S.local.verifications=DATA.verifications}
-  S.cart=[];S.promo=null;S.lastOrder=(res&&res.id)||oid;S.justOrdered=true;C.step=1;save();counts();location.hash='confirmation';
+  S.cart=[];S.promo=null;S.lastOrder=(res&&res.id)||oid;S.justOrdered=true;C.step=1;save();counts();
+  if(d.pay!=='À la livraison'){
+   try{const payment=await apiRequest('/orders/'+encodeURIComponent(S.lastOrder)+'/payments',{method:'POST',body:JSON.stringify({phone:d.momo||C.tel})});S.paymentMessage=payment.checkoutUrl?'Redirection vers le paiement sécurisé…':'En attente de confirmation du prestataire.';save();if(payment.checkoutUrl){location.assign(payment.checkoutUrl);return}}
+   catch(paymentError){S.paymentMessage='La commande est enregistrée, mais le paiement n’a pas pu être lancé : '+paymentError.message;save()}
+  }else S.paymentMessage='';
+  location.hash='confirmation';
  }catch(error){$('#e3').textContent=error.message}
 })()}
 if(k==='auth'){

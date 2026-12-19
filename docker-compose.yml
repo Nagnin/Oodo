@@ -3,11 +3,9 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: oodo
-      POSTGRES_USER: oodo
-      POSTGRES_PASSWORD: oodo
-    ports:
-      - "5432:5432"
+      POSTGRES_DB: ${POSTGRES_DB:-oodo}
+      POSTGRES_USER: ${POSTGRES_USER:-oodo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - oodo-postgres:/var/lib/postgresql/data
     healthcheck:
@@ -20,7 +18,11 @@ services:
     build:
       context: ./backend
     environment:
-      DATABASE_URL: postgresql://oodo:oodo@postgres:5432/oodo
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-oodo}
+      PGUSER: ${POSTGRES_USER:-oodo}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     command: ["npm", "run", "db:migrate"]
     depends_on:
       postgres:
@@ -32,10 +34,17 @@ services:
       context: ./backend
     environment:
       PORT: 4173
-      DATABASE_URL: postgresql://oodo:oodo@postgres:5432/oodo
-      JWT_SECRET: ${JWT_SECRET:-change-this-secret-in-production}
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-oodo}
+      PGUSER: ${POSTGRES_USER:-oodo}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
       NODE_ENV: ${NODE_ENV:-production}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
+      PAYMENT_RETURN_URL: ${PAYMENT_RETURN_URL:-}
     depends_on:
       postgres:
         condition: service_healthy

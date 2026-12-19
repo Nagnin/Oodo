@@ -1,30 +1,72 @@
 import 'dotenv/config';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { calculateCommission } from './domain/money.js';
+import { resolveSaleTransition } from './domain/sales.js';
+import { getPaymentProvider, providerForMethod, supportedPaymentProviders } from './payments/providers.js';
 
 const app = express();
 const { Pool } = pg;
 const root = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(root, '../frontend');
 const port = Number(process.env.PORT || 4173);
-const pool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL })
+if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32)) {
+  throw new Error('JWT_SECRET doit être défini et contenir au moins 32 caractères en production');
+}
+const jwtSecret = process.env.JWT_SECRET || randomBytes(32).toString('hex');
+const pool = process.env.DATABASE_URL || process.env.PGHOST
+  ? new Pool(process.env.DATABASE_URL ? { connectionString: process.env.DATABASE_URL } : undefined)
   : null;
 
-app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '6mb' }));
+const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean);
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'https:'],
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      frameAncestors: ["'none'"],
+    },
+  },
+  crossOriginEmbedderPolicy: false,
+}));
+app.use(cors({
+  origin: (origin, callback) => callback(null, Boolean(origin && allowedOrigins.includes(origin))),
+  credentials: true,
+}));
+app.use(express.json({
+  limit: '1mb',
+  verify(req, _res, buffer) {
+    req.rawBody = Buffer.from(buffer);
+  },
+}));
+
+const authRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Trop de tentatives. Réessayez dans quelques minutes.' },
+});
 
 function authRequired(req, res, next) {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Authentification requise' });
   try {
-    req.user = jwt.verify(header.slice(7), process.env.JWT_SECRET || 'development-secret');
+    req.user = jwt.verify(header.slice(7), jwtSecret);
     next();
   } catch {
     res.status(401).json({ error: 'Session invalide ou expirée' });
@@ -34,7 +76,7 @@ function authRequired(req, res, next) {
 function signToken(user) {
   return jwt.sign(
     { sub: user.id, role: user.role, phone: user.phone },
-    process.env.JWT_SECRET || 'development-secret',
+    jwtSecret,
     { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
   );
 }
@@ -53,7 +95,7 @@ app.get('/api/health', async (_req, res) => {
   res.json({ status: 'ok', database: await dbReady() ? 'connected' : 'unconfigured' });
 });
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimit, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const { name, phone, password, role = 'buyer' } = req.body;
   if (!name?.trim() || !phone?.trim() || !password) {
@@ -94,7 +136,7 @@ app.get('/api/auth/me', authRequired, async (req, res) => {
   res.json(result.rows[0]);
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimit, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const { phone, password } = req.body;
   if (!phone?.trim() || !password) return res.status(400).json({ error: 'Téléphone et mot de passe requis' });
@@ -157,16 +199,72 @@ async function ownedShopIds(userId) {
   return result.rows.map(row => row.id);
 }
 
+const epochMillis = (date) => new Date(date).getTime();
+const saleToDoc = (sale) => ({
+  id: sale.id,
+  orderId: sale.order_id,
+  buyer: sale.buyer_id,
+  buyerFirst: sale.buyer_name,
+  commune: sale.commune,
+  cat: sale.category,
+  vendor: sale.vendor_id,
+  vendorName: sale.vendor_name,
+  items: sale.items,
+  sub: Number(sale.subtotal),
+  ship: Number(sale.shipping_fee),
+  shipCost: Number(sale.shipping_cost),
+  verFee: Number(sale.verification_fee),
+  discount: Number(sale.discount),
+  total: Number(sale.total),
+  rate: Number(sale.commission_rate),
+  commission: Number(sale.commission_amount),
+  payout: Number(sale.payout_amount),
+  pay: sale.payment_method,
+  mode: sale.delivery_mode,
+  status: sale.status,
+  escrow: sale.escrow_status,
+  createdAt: epochMillis(sale.created_at),
+  hist: sale.history,
+});
+const typedDoc = (collection, row) => {
+  if (collection === 'deliveries') return {
+    id: row.id, saleId: row.sale_id, orderId: row.order_id, vendor: row.vendor_id,
+    partner: row.partner_id || '', partnerName: row.partner_name, zone: row.zone || '',
+    size: row.parcel_size || '', fee: Number(row.fee), cost: Number(row.cost), status: row.status,
+    attempts: row.attempts, incidents: row.incidents, history: row.history, createdAt: epochMillis(row.created_at),
+  };
+  if (collection === 'verifications') return {
+    id: row.id, saleId: row.sale_id, orderId: row.order_id, product: row.product_id,
+    name: row.product_name, cat: row.category, price: Number(row.price), fee: Number(row.fee),
+    status: row.status, report: row.report, createdAt: epochMillis(row.created_at),
+  };
+  if (collection === 'campaigns') return {
+    id: row.id, vendor: row.vendor_id, product: row.product_id, productName: row.product_name,
+    days: row.days, price: Number(row.price), status: row.status, createdAt: epochMillis(row.created_at),
+    start: row.starts_at ? epochMillis(row.starts_at) : null, end: row.ends_at ? epochMillis(row.ends_at) : null,
+  };
+  return {
+    id: row.id, saleId: row.sale_id, orderId: row.order_id, vendor: row.vendor_id,
+    cat: row.category, type: row.entry_type, amount: Number(row.amount), status: row.status,
+    t: epochMillis(row.occurred_at),
+  };
+};
+
 app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
   const id = String(req.params.id);
   const doc = req.body;
-  if (!collection || !id) return res.status(400).json({ error: 'Identifiant invalide' });
+  if (!collection || !id || !doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return res.status(400).json({ error: 'Identifiant ou document invalide' });
+  }
+  if (collection === 'sales' || collection === 'ledger' || collection === 'deliveries') {
+    return res.status(405).json({ error: 'Cette ressource est gérée exclusivement par les actions du serveur' });
+  }
   const roles = {
-    buyer: ['sales', 'reviews', 'verifications'],
-    vendor: ['sales', 'shops', 'products', 'payouts', 'campaigns', 'adstats'],
-    admin: ['sales', 'payouts', 'reviews', 'shops', 'products', 'config', 'ledger', 'verifications', 'deliveries', 'campaigns', 'adstats']
+    buyer: ['reviews'],
+    vendor: ['shops', 'products', 'payouts', 'campaigns', 'adstats'],
+    admin: ['payouts', 'reviews', 'shops', 'products', 'config', 'verifications', 'campaigns', 'adstats']
   };
   if (!roles[req.user.role]?.includes(collection)) {
     return res.status(403).json({ error: 'Action non autorisée' });
@@ -176,30 +274,12 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
     [collection, id]
   );
   const oldDoc = existing.rows[0]?.doc;
-  if (collection === 'sales' && !oldDoc && req.user.role !== 'admin') {
-    return res.status(403).json({ error: 'Les commandes doivent être créées via le parcours de commande' });
-  }
-  if (collection === 'sales' && oldDoc) {
-    const shopIds = req.user.role === 'vendor' ? await ownedShopIds(req.user.sub) : [];
-    if (req.user.role === 'buyer' && oldDoc.buyer !== req.user.sub) {
-      return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
-    }
-    if (req.user.role === 'vendor' && !shopIds.includes(oldDoc.vendor)) {
-      return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
-    }
-  }
   if (collection === 'shops' && doc.owner !== req.user.sub) {
     return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
   }
-  if (['products', 'payouts', 'campaigns', 'adstats', 'sales'].includes(collection) && req.user.role !== 'admin') {
+  if (['products', 'payouts', 'campaigns', 'adstats'].includes(collection) && req.user.role !== 'admin') {
     const shopIds = await ownedShopIds(req.user.sub);
-    if (collection === 'sales' && req.user.role === 'buyer' && doc.buyer !== req.user.sub) {
-      return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
-    }
-    if (collection === 'sales' && req.user.role === 'vendor' && !shopIds.includes(doc.vendor)) {
-      return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
-    }
-    if (collection !== 'sales' && !shopIds.includes(doc.vendor || doc.v)) {
+    if (!shopIds.includes(doc.vendor || doc.v)) {
       return res.status(403).json({ error: 'Cette ressource ne concerne pas votre boutique' });
     }
   }
@@ -209,12 +289,40 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
   if (collection === 'reviews' && oldDoc && oldDoc.buyer !== req.user.sub && req.user.role !== 'admin') {
     return res.status(403).json({ error: 'Cet avis ne vous appartient pas' });
   }
-  if (collection === 'verifications') {
-    const order = await pool.query(
-      'SELECT id FROM orders WHERE id=$1 AND buyer_id=$2',
-      [doc.orderId, req.user.sub]
+  if (collection === 'verifications') return res.status(405).json({ error: 'Les vérifications sont gérées par l’administration' });
+  if (collection === 'config' && req.user.role !== 'admin') return res.status(403).json({ error: 'Accès administrateur requis' });
+  if (collection === 'config' && !validConfig(doc)) return res.status(400).json({ error: 'Configuration de tarifs invalide' });
+  if (collection === 'campaigns') {
+    const stored = await pool.query('SELECT * FROM campaigns WHERE id=$1 FOR UPDATE', [id]);
+    if (doc.status === 'cancelled' && stored.rows[0] &&
+        (stored.rows[0].status === 'awaiting_payment' || req.user.role === 'admin')) {
+      const result = await pool.query(
+        `UPDATE campaigns SET status='cancelled',updated_at=NOW() WHERE id=$1 RETURNING *`,
+        [id]
+      );
+      return res.json(typedDoc('campaigns', result.rows[0]));
+    }
+    if (stored.rows[0] || doc.status !== 'awaiting_payment' || ![3, 7, 30].includes(Number(doc.days))) {
+      return res.status(405).json({ error: 'Une campagne ne peut être activée qu’après confirmation de paiement' });
+    }
+    const productId = cleanText(doc.product, 80);
+    const products = await pool.query(
+      `SELECT doc FROM collection_docs WHERE collection='products' AND id=$1`,
+      [productId]
     );
-    if (!order.rows[0]) return res.status(403).json({ error: 'Vérification non autorisée' });
+    const product = products.rows[0]?.doc;
+    if (!product || (product.v || product.shop_id || product.vendor) !== doc.vendor) {
+      return res.status(403).json({ error: 'Produit ou boutique non autorisé' });
+    }
+    const configResult = await pool.query(`SELECT doc FROM collection_docs WHERE collection='config' AND id='main'`);
+    const days = Number(doc.days);
+    const price = Number(configResult.rows[0]?.doc?.ads?.[days] ?? ({ 3: 1000, 7: 2000, 30: 5000 })[days]);
+    const result = await pool.query(
+      `INSERT INTO campaigns (id,vendor_id,product_id,product_name,days,price,status)
+       VALUES ($1,$2,$3,$4,$5,$6,'awaiting_payment') RETURNING *`,
+      [id, doc.vendor, productId, product.name || product.n || productId, days, price]
+    );
+    return res.status(201).json(typedDoc('campaigns', result.rows[0]));
   }
   const result = await pool.query(
     `INSERT INTO collection_docs (collection, id, doc)
@@ -229,7 +337,41 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
 app.get('/api/collections/:collection', async (req, res) => {
   if (!pool) return res.json([]);
   const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
-  if (['products', 'shops', 'reviews', 'config'].includes(collection)) {
+  if (collection === 'config') {
+    const result = await pool.query(
+      'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
+      [collection]
+    );
+    const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : null;
+    if (bearer) {
+      try {
+        if (jwt.verify(bearer, jwtSecret).role === 'admin') return res.json(result.rows.map(row => row.doc));
+      } catch {
+        return res.status(401).json({ error: 'Session invalide ou expirée' });
+      }
+    }
+    return res.json(result.rows.map(({ doc }) => ({
+      id: 'main',
+      commissionRate: Number(doc.commissionRate ?? 0.1),
+      verifRate: Number(doc.verifRate ?? 0.1),
+      ads: doc.ads || { 3: 1000, 7: 2000, 30: 5000 },
+      relais: { fee: Number(doc.relais?.fee ?? 1000) },
+      tariffs: Object.fromEntries(['abidjan', 'interieur'].map(zone => [
+        zone,
+        Object.fromEntries(['small', 'medium', 'large'].map(size => [
+          size,
+          [Number(doc.tariffs?.[zone]?.[size]?.[0] ?? 0)],
+        ])),
+      ])),
+      partners: Array.isArray(doc.partners)
+        ? doc.partners.map(({ id, n, active, zones }) => ({ id, n, active, zones }))
+        : [
+            { id: 'express-ci', n: 'Express CI Livraison', active: true, zones: ['abidjan', 'interieur'] },
+            { id: 'abj-moto', n: 'Abidjan Moto Express', active: true, zones: ['abidjan'] },
+          ],
+    })));
+  }
+  if (['products', 'shops', 'reviews'].includes(collection)) {
     const result = await pool.query(
       'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
       [collection]
@@ -240,9 +382,49 @@ app.get('/api/collections/:collection', async (req, res) => {
     return res.status(401).json({ error: 'Authentification requise' });
   }
   try {
-    req.user = jwt.verify(req.headers.authorization.slice(7), process.env.JWT_SECRET || 'development-secret');
+    req.user = jwt.verify(req.headers.authorization.slice(7), jwtSecret);
   } catch {
     return res.status(401).json({ error: 'Session invalide ou expirée' });
+  }
+  if (['sales', 'ledger', 'deliveries', 'verifications', 'campaigns'].includes(collection)) {
+    if (collection === 'sales' && req.user.role === 'buyer') {
+      const sales = await pool.query('SELECT * FROM sales WHERE buyer_id=$1 ORDER BY created_at DESC', [req.user.sub]);
+      return res.json(sales.rows.map(saleToDoc));
+    }
+    if (collection === 'sales' && req.user.role === 'vendor') {
+      const shops = await ownedShopIds(req.user.sub);
+      const sales = await pool.query('SELECT * FROM sales WHERE vendor_id=ANY($1::text[]) ORDER BY created_at DESC', [shops]);
+      return res.json(sales.rows.map(saleToDoc));
+    }
+    if (req.user.role !== 'admin') {
+      if (req.user.role === 'buyer' && collection === 'verifications') {
+        const rows = await pool.query(
+          `SELECT v.* FROM verifications v JOIN sales s ON s.id=v.sale_id
+           WHERE s.buyer_id=$1 ORDER BY v.created_at DESC`,
+          [req.user.sub]
+        );
+        return res.json(rows.rows.map(row => typedDoc(collection, row)));
+      }
+      if (req.user.role === 'buyer' && collection === 'deliveries') {
+        const rows = await pool.query(
+          `SELECT d.* FROM deliveries d JOIN sales s ON s.id=d.sale_id
+           WHERE s.buyer_id=$1 ORDER BY d.created_at DESC`,
+          [req.user.sub]
+        );
+        return res.json(rows.rows.map(row => typedDoc(collection, row)));
+      }
+      if (req.user.role === 'vendor' && ['deliveries', 'campaigns'].includes(collection)) {
+        const shops = await ownedShopIds(req.user.sub);
+        const table = collection;
+        const result = await pool.query(`SELECT * FROM ${table} WHERE vendor_id=ANY($1::text[]) ORDER BY created_at DESC`, [shops]);
+        return res.json(result.rows.map(row => typedDoc(collection, row)));
+      }
+      return res.status(403).json({ error: 'Accès non autorisé' });
+    }
+    const result = await pool.query(
+      `SELECT * FROM ${collection} ORDER BY ${collection === 'ledger' ? 'occurred_at' : 'created_at'} DESC`
+    );
+    return res.json(result.rows.map(row => collection === 'sales' ? saleToDoc(row) : typedDoc(collection, row)));
   }
   let result;
   if (req.user.role === 'admin') {
@@ -250,13 +432,16 @@ app.get('/api/collections/:collection', async (req, res) => {
       'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
       [collection]
     );
-  } else if (collection === 'sales' && req.user.role === 'buyer') {
-    result = await pool.query(
-      `SELECT doc FROM collection_docs WHERE collection=$1 AND doc->>'buyer'=$2 ORDER BY updated_at DESC`,
-      [collection, req.user.sub]
-    );
-  } else if (['sales', 'payouts', 'campaigns', 'adstats', 'deliveries'].includes(collection) && req.user.role === 'vendor') {
+  } else if (['sales', 'payouts', 'campaigns', 'adstats', 'deliveries'].includes(collection) && ['vendor', 'buyer'].includes(req.user.role)) {
     const shops = await ownedShopIds(req.user.sub);
+    if (collection === 'sales' && req.user.role === 'buyer') {
+      result = await pool.query('SELECT * FROM sales WHERE buyer_id=$1 ORDER BY created_at DESC', [req.user.sub]);
+      return res.json(result.rows.map(saleToDoc));
+    }
+    if (collection === 'sales' && req.user.role === 'vendor') {
+      result = await pool.query('SELECT * FROM sales WHERE vendor_id=ANY($1::text[]) ORDER BY created_at DESC', [shops]);
+      return res.json(result.rows.map(saleToDoc));
+    }
     result = await pool.query(
       `SELECT doc FROM collection_docs
        WHERE collection=$1 AND doc->>'vendor'=ANY($2::text[])
@@ -269,7 +454,7 @@ app.get('/api/collections/:collection', async (req, res) => {
   res.json(result.rows.map(row => row.doc));
 });
 
-const PAYMENT_METHODS = ['Orange Money', 'MTN MoMo', 'Moov Money', 'Wave', 'Carte bancaire', 'À la livraison'];
+const PAYMENT_METHODS = [...supportedPaymentProviders().map(provider => provider.method), 'À la livraison'];
 const DELIVERY_MODES = ['domicile', 'relais', 'retrait'];
 const ABIDJAN = new Set(['Cocody','Yopougon','Marcory','Plateau','Abobo','Koumassi','Treichville','Adjamé','Port-Bouët','Bingerville','Attécoubé','Songon']);
 const INTERIOR = new Set(['Bouaké','Yamoussoukro','San-Pédro','Daloa','Korhogo']);
@@ -282,6 +467,26 @@ const CFG0 = {commissionRate:.10,verifRate:.10,relais:{fee:1000,cost:800},
 const money = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 const cleanText = (value, max = 120) => String(value || '').trim().slice(0, max);
 const isDeadSale = (status) => status === 'cancelled' || status === 'refunded';
+
+function validConfig(doc) {
+  const validRate = value => Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1;
+  const validAmount = value => Number.isFinite(Number(value)) && Number(value) >= 0;
+  if (!validRate(doc.commissionRate) || !validRate(doc.verifRate) ||
+      ![3, 7, 30].every(days => validAmount(doc.ads?.[days])) ||
+      !validAmount(doc.relais?.fee) || !validAmount(doc.relais?.cost) ||
+      !validAmount(doc.incidentCost)) return false;
+  for (const zone of ['abidjan', 'interieur']) {
+    for (const size of ['small', 'medium', 'large']) {
+      const tariff = doc.tariffs?.[zone]?.[size];
+      if (!Array.isArray(tariff) || tariff.length !== 2 || !tariff.every(validAmount)) return false;
+    }
+  }
+  return Array.isArray(doc.partners) && doc.partners.every(partner =>
+    typeof partner.id === 'string' && typeof partner.n === 'string' &&
+    typeof partner.active === 'boolean' && Array.isArray(partner.zones) &&
+    Number.isFinite(Number(partner.factor)) && Number(partner.factor) > 0 && Number(partner.factor) <= 10
+  );
+}
 
 async function loadConfig(client) {
   const result = await client.query(`SELECT doc FROM collection_docs WHERE collection='config' AND id='main'`);
@@ -375,12 +580,11 @@ async function loadSoldQuantities(client, ids) {
   const result = await client.query(
     `SELECT item->>'id' AS product_id,
             COALESCE(SUM(CASE WHEN (item->>'q') ~ '^[0-9]+$' THEN (item->>'q')::int ELSE 0 END), 0) AS sold
-     FROM collection_docs cd,
+     FROM sales s,
           LATERAL jsonb_array_elements(
-            CASE WHEN jsonb_typeof(cd.doc->'items') = 'array' THEN cd.doc->'items' ELSE '[]'::jsonb END
+            CASE WHEN jsonb_typeof(s.items) = 'array' THEN s.items ELSE '[]'::jsonb END
           ) AS item
-     WHERE cd.collection = 'sales'
-       AND COALESCE(cd.doc->>'status', '') NOT IN ('cancelled', 'refunded')
+     WHERE s.status NOT IN ('cancelled', 'refunded')
        AND item->>'id' = ANY($1::text[])
      GROUP BY item->>'id'`,
     [ids]
@@ -489,7 +693,7 @@ app.post('/api/orders', authRequired, async (req, res) => {
       const groupVerFee = money(group.reduce((sum, g) => {
         return sum + (g.line.ver && canVerifyProduct(g.product) ? Math.round(Number(g.product.price) * g.line.quantity * Number(cfg.verifRate || 0)) : 0);
       }, 0));
-      const commission = Math.round(groupSub * Number(cfg.commissionRate || 0));
+      const commission = calculateCommission(groupSub, Number(cfg.commissionRate || 0));
       const vendorName = group[0].product.shop_name || vendor;
       const items = group.map(({ line, product }) => {
         const verEligible = line.ver && canVerifyProduct(product);
@@ -583,18 +787,27 @@ app.post('/api/orders', authRequired, async (req, res) => {
     }
     for (const sale of sales) {
       await client.query(
-        `INSERT INTO collection_docs (collection,id,doc)
-         VALUES ('sales',$1,$2)
-         ON CONFLICT (collection,id) DO NOTHING`,
-        [sale.id, sale]
+        `INSERT INTO sales
+         (id,order_id,buyer_id,buyer_name,vendor_id,vendor_name,category,items,
+          subtotal,shipping_fee,shipping_cost,verification_fee,discount,total,
+          commission_rate,commission_amount,payout_amount,payment_method,delivery_mode,
+          commune,status,escrow_status,history,created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,to_timestamp($24::double precision / 1000))
+         ON CONFLICT (id) DO NOTHING`,
+        [sale.id, sale.orderId, sale.buyer, nom, sale.vendor, sale.vendorName, sale.cat,
+         JSON.stringify(sale.items), sale.sub, sale.ship, sale.shipCost, sale.verFee, sale.discount,
+         sale.total, sale.rate, sale.commission, sale.payout, sale.pay, sale.mode, sale.commune,
+         sale.status, sale.escrow, JSON.stringify(sale.hist), sale.createdAt]
       );
     }
     for (const ver of verifications) {
       await client.query(
-        `INSERT INTO collection_docs (collection,id,doc)
-         VALUES ('verifications',$1,$2)
-         ON CONFLICT (collection,id) DO NOTHING`,
-        [ver.id, ver]
+        `INSERT INTO verifications
+         (id,sale_id,order_id,product_id,product_name,category,price,fee,status,created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10::double precision / 1000))
+         ON CONFLICT (id) DO NOTHING`,
+        [ver.id, ver.saleId, ver.orderId, ver.product, ver.name, ver.cat, ver.price, ver.fee,
+         ver.status, ver.createdAt]
       );
     }
     await client.query('COMMIT');
@@ -606,6 +819,541 @@ app.post('/api/orders', authRequired, async (req, res) => {
   } finally {
     client.release();
   }
+});
+
+app.post('/api/orders/:id/payments', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const client = await pool.connect();
+  let attempt;
+  let transactionOpen = false;
+  try {
+    await client.query('BEGIN');
+    transactionOpen = true;
+    const result = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const order = result.rows[0];
+    if (!order) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Commande introuvable' });
+    }
+    if (order.buyer_id !== req.user.sub) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
+    }
+    const providerId = providerForMethod(order.payment_method);
+    if (!providerId) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Ce moyen de paiement ne permet pas un paiement en ligne' });
+    }
+    if (order.status !== 'pending') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Cette commande n’attend plus de paiement' });
+    }
+    const pending = await client.query(
+      `SELECT * FROM payment_attempts WHERE order_id=$1 AND status='pending'
+       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+      [order.id]
+    );
+    if (pending.rows[0]) {
+      attempt = pending.rows[0];
+      if (attempt.provider !== providerId) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Un paiement est déjà en cours avec un autre prestataire' });
+      }
+      if (attempt.checkout_url) {
+        await client.query('COMMIT');
+        transactionOpen = false;
+        return res.status(200).json({ provider: providerId, reference: attempt.reference, checkoutUrl: attempt.checkout_url });
+      }
+    } else {
+      const reference = randomUUID();
+      const inserted = await client.query(
+        `INSERT INTO payment_attempts (order_id,provider,reference,amount,status)
+         VALUES ($1,$2,$3,$4,'pending') RETURNING *`,
+        [order.id, providerId, reference, order.total]
+      );
+      attempt = inserted.rows[0];
+    }
+    await client.query('COMMIT');
+    transactionOpen = false;
+
+    const provider = getPaymentProvider(providerId);
+    const callbackBase = process.env.PUBLIC_API_URL || `${req.protocol}://${req.get('host')}`;
+    const providerResult = await provider.createPayment({
+      reference: attempt.reference,
+      amount: Number(attempt.amount),
+      phone: order.address.tel,
+      callbackUrl: `${callbackBase}/api/payments/${providerId}/webhook`,
+      returnUrl: process.env.PAYMENT_RETURN_URL || undefined,
+    });
+    await pool.query(
+      `UPDATE payment_attempts SET reference=$2,checkout_url=$3,updated_at=NOW() WHERE id=$1`,
+      [attempt.id, providerResult.reference, providerResult.checkoutUrl]
+    );
+    await pool.query(
+      `UPDATE orders SET payment_provider=$2,payment_reference=$3,updated_at=NOW() WHERE id=$1`,
+      [order.id, providerId, providerResult.reference]
+    );
+    res.status(201).json({ provider: providerId, reference: providerResult.reference, checkoutUrl: providerResult.checkoutUrl });
+  } catch (error) {
+    if (transactionOpen) await client.query('ROLLBACK').catch(() => {});
+    if (attempt) {
+      await pool.query(`UPDATE payment_attempts SET status='failed',updated_at=NOW() WHERE id=$1`, [attempt.id]).catch(() => {});
+    }
+    console.error('Payment initiation failed:', error);
+    res.status(error.status || 502).json({ error: error.status ? error.message : 'Impossible d’initier le paiement auprès du prestataire' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/payments/:provider/webhook', async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const providerId = req.params.provider;
+  let provider;
+  try {
+    provider = getPaymentProvider(providerId);
+  } catch {
+    return res.status(404).json({ error: 'Prestataire de paiement inconnu' });
+  }
+  if (!provider.verifyWebhook(req.rawBody || Buffer.alloc(0), req.get('x-provider-signature'))) {
+    return res.status(401).json({ error: 'Signature du webhook invalide' });
+  }
+  const { event_id: eventId, reference, status, amount, currency } = req.body || {};
+  if (!eventId || !reference || !Number.isFinite(Number(amount)) || currency !== 'XOF') {
+    return res.status(400).json({ error: 'Événement de paiement incomplet ou invalide' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const recorded = await client.query(
+      `INSERT INTO payment_events (provider,event_id) VALUES ($1,$2)
+       ON CONFLICT DO NOTHING RETURNING event_id`,
+      [providerId, String(eventId).slice(0, 180)]
+    );
+    if (!recorded.rowCount) {
+      await client.query('COMMIT');
+      return res.json({ received: true, duplicate: true });
+    }
+    const result = await client.query(
+      `SELECT pa.*,o.status AS order_status,o.total AS order_total
+       FROM payment_attempts pa JOIN orders o ON o.id=pa.order_id
+       WHERE pa.provider=$1 AND pa.reference=$2
+       FOR UPDATE OF pa,o`,
+      [providerId, reference]
+    );
+    const attempt = result.rows[0];
+    if (!attempt) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Référence de paiement introuvable' });
+    }
+    if (Number(attempt.amount) !== Number(amount)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Le montant reçu ne correspond pas à la commande' });
+    }
+    if (status !== 'paid' && status !== 'failed') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'État de paiement non pris en charge' });
+    }
+    if (attempt.status !== 'pending' || attempt.order_status !== 'pending') {
+      await client.query('COMMIT');
+      return res.json({ received: true, unchanged: true });
+    }
+    if (status === 'failed') {
+      await client.query(`UPDATE payment_attempts SET status='failed',updated_at=NOW() WHERE id=$1`, [attempt.id]);
+      await client.query('COMMIT');
+      return res.json({ received: true });
+    }
+
+    await client.query(`UPDATE payment_attempts SET status='paid',updated_at=NOW() WHERE id=$1`, [attempt.id]);
+    await client.query(
+      `UPDATE orders SET status='paid',escrow_status='held',updated_at=NOW() WHERE id=$1`,
+      [attempt.order_id]
+    );
+    const paidSales = await client.query(
+      `UPDATE sales SET status='paid',escrow_status='held',
+       history=history || jsonb_build_array(jsonb_build_object('s','paid','e','held','t',(extract(epoch FROM NOW())*1000)::bigint,'by','Paiement confirmé')),
+       updated_at=NOW()
+       WHERE order_id=$1 AND status='pending' RETURNING *`,
+      [attempt.order_id]
+    );
+    for (const sale of paidSales.rows) {
+      await client.query(
+        `INSERT INTO ledger_entries (id,sale_id,order_id,vendor_id,category,entry_type,action_key,amount,status,metadata)
+         VALUES ($1,$2,$3,$4,$5,'payment',$6,$7,'booked',$8)`,
+        [`payment-${attempt.id}-${sale.id}`, sale.id, sale.order_id, sale.vendor_id, sale.category,
+         `payment:${attempt.id}`, sale.total, JSON.stringify({ provider: providerId, reference })]
+      );
+    }
+    await client.query('COMMIT');
+    res.json({ received: true, status: 'paid' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Payment webhook processing failed:', error);
+    res.status(500).json({ error: 'Impossible de traiter le webhook de paiement' });
+  } finally {
+    client.release();
+  }
+});
+
+async function insertLedger(client, sale, entry) {
+  await client.query(
+    `INSERT INTO ledger_entries
+     (id,sale_id,order_id,vendor_id,category,entry_type,action_key,amount,status,occurred_at,metadata)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),$10)
+     ON CONFLICT (id) DO NOTHING`,
+    [entry.id, sale.id, sale.order_id, sale.vendor_id, sale.category, entry.type,
+     entry.action, entry.amount, entry.status || 'booked', JSON.stringify(entry.metadata || {})]
+  );
+}
+
+app.post('/api/sales/:id/actions', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const action = req.body?.action;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query('SELECT * FROM sales WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const sale = result.rows[0];
+    if (!sale) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Vente introuvable' });
+    }
+    const shopIds = req.user.role === 'vendor' ? await ownedShopIds(req.user.sub) : [];
+    const next = resolveSaleTransition(sale, action, {
+      role: req.user.role,
+      id: req.user.sub,
+      shopId: shopIds.includes(sale.vendor_id) ? sale.vendor_id : null,
+    });
+    if (!next) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Action non autorisée ou transition invalide' });
+    }
+    if (action === 'ship') {
+      const unfinished = await client.query(
+        `SELECT 1 FROM verifications WHERE sale_id=$1 AND status NOT IN ('verified','failed_accepted') LIMIT 1`,
+        [sale.id]
+      );
+      if (unfinished.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'La vérification doit être terminée avant l’expédition' });
+      }
+    }
+    if (action === 'acceptfail') {
+      const accepted = await client.query(
+        `UPDATE verifications SET status='failed_accepted',updated_at=NOW()
+         WHERE sale_id=$1 AND status='failed'`,
+        [sale.id]
+      );
+      if (!accepted.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Aucune vérification échouée à accepter' });
+      }
+    }
+
+    const now = Date.now();
+    const actor = action === 'confirm' ? 'Acheteur' : action === 'refund' || action === 'release' ? 'Oodo' : req.user.role === 'vendor' ? 'Vendeur' : 'Acheteur';
+    const history = [...(sale.history || []), { s: next.status, e: next.escrowStatus, t: now, by: actor }];
+    const updated = await client.query(
+      `UPDATE sales SET status=$2,escrow_status=$3,history=$4,updated_at=NOW()
+       WHERE id=$1 RETURNING *`,
+      [sale.id, next.status, next.escrowStatus, JSON.stringify(history)]
+    );
+    const currentSale = updated.rows[0];
+    await insertLedger(client, currentSale, {
+      id: `transition-${randomUUID()}`, action: `${action}:${now}`, type: 'sale_transition',
+      amount: 0, metadata: { from: sale.status, to: next.status, actor: req.user.sub },
+    });
+
+    if (action === 'ship') {
+      const cfg = await loadConfig(client);
+      const quote = quoteShip((sale.items || []).map(item => ({ category: item.cat })), sale.delivery_mode, sale.commune, cfg);
+      await client.query(
+        `INSERT INTO deliveries
+         (id,sale_id,order_id,vendor_id,partner_id,partner_name,zone,parcel_size,fee,cost,status,attempts,history)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'en transit',1,$11)
+         ON CONFLICT (sale_id) DO NOTHING`,
+        [sale.id, sale.id, sale.order_id, sale.vendor_id, quote.partner?.id || null,
+         quote.partner?.n || 'Retrait chez le vendeur', quote.zone || null, quote.size || null,
+         sale.shipping_fee, sale.shipping_cost,
+         JSON.stringify([{ s: 'en transit', t: now }])]
+      );
+    }
+    if (action === 'confirm' || action === 'release') {
+      const verifications = await client.query(
+        `SELECT COALESCE(SUM(fee),0) AS fees FROM verifications
+         WHERE sale_id=$1 AND status IN ('verified','failed','failed_accepted')`,
+        [sale.id]
+      );
+      const releaseAction = action === 'release' ? 'release' : 'confirm';
+      for (const [type, amount] of [
+        ['commission', Number(sale.commission_amount)],
+        ['delivery_fee', Number(sale.shipping_fee)],
+        ['delivery_cost', Number(sale.shipping_cost)],
+        ['verification', Number(verifications.rows[0].fees)],
+      ]) {
+        if (amount > 0) await insertLedger(client, currentSale, {
+          id: `${releaseAction}-${sale.id}-${type}`,
+          action: releaseAction,
+          type,
+          amount,
+        });
+      }
+      await client.query(
+        `UPDATE deliveries SET status='livrée',
+         history=history || jsonb_build_array(jsonb_build_object('s','livrée','t',$2::bigint)),
+         updated_at=NOW() WHERE sale_id=$1 AND status='en transit'`,
+        [sale.id, now]
+      );
+    }
+    if (action === 'cancel' || action === 'refund') {
+      if (next.escrowStatus === 'refunded') {
+        const verificationResult = await client.query(
+          `SELECT COALESCE(SUM(fee),0) AS fees FROM verifications
+           WHERE sale_id=$1 AND status IN ('verified','failed','failed_accepted')`,
+          [sale.id]
+        );
+        const refundAmount = Math.max(0, Number(sale.total) - Number(verificationResult.rows[0].fees));
+        if (action === 'refund') {
+          await client.query(
+            `UPDATE ledger_entries SET status='refunded'
+             WHERE sale_id=$1 AND entry_type IN ('commission','delivery_fee')`,
+            [sale.id]
+          );
+        }
+        if (refundAmount > 0) await insertLedger(client, currentSale, {
+          id: `${action}-${sale.id}`, action, type: 'refund',
+          amount: refundAmount, metadata: { previousStatus: sale.status },
+        });
+      }
+    }
+
+    await client.query(
+      `UPDATE orders o SET
+       status=CASE WHEN EXISTS (
+         SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.status='dispute'
+       ) THEN 'dispute' WHEN NOT EXISTS (
+         SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.status NOT IN ('delivered','cancelled','refunded')
+       ) THEN CASE
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.status='refunded') THEN 'refunded'
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.status='delivered') THEN 'delivered'
+         ELSE 'cancelled' END
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.status='shipped') THEN 'shipped'
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.status='preparing') THEN 'preparing'
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.status='paid') THEN 'paid'
+         ELSE o.status END,
+       escrow_status=CASE
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.escrow_status='frozen') THEN 'frozen'
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.escrow_status='held') THEN 'held'
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.escrow_status='cod') THEN 'cod'
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.escrow_status='refunded') THEN 'refunded'
+         WHEN EXISTS (SELECT 1 FROM sales s WHERE s.order_id=o.id AND s.escrow_status='released') THEN 'released'
+         ELSE 'none' END,
+       updated_at=NOW()
+       WHERE o.id=$1`,
+      [sale.order_id]
+    );
+    await client.query('COMMIT');
+    res.json(saleToDoc(currentSale));
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Sale action failed:', error);
+    res.status(500).json({ error: 'Impossible de mettre à jour la vente' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/verifications/:id/actions', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Accès administrateur requis' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query('SELECT * FROM verifications WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const verification = result.rows[0];
+    if (!verification) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Vérification introuvable' });
+    }
+    const action = req.body?.action;
+    let status;
+    let report = verification.report;
+    if (action === 'start' && verification.status === 'requested') status = 'in_progress';
+    else if (action === 'report' && verification.status === 'in_progress') {
+      const { agent, note, items } = req.body;
+      if (!String(agent || '').trim() || !Array.isArray(items) || !items.length ||
+          items.length > 12 || items.some(item => typeof item.label !== 'string' || typeof item.ok !== 'boolean')) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Rapport de vérification invalide' });
+      }
+      report = { agent: String(agent).trim().slice(0, 120), note: String(note || '').trim().slice(0, 1000), items, t: Date.now() };
+      status = items.every(item => item.ok) ? 'verified' : 'failed';
+    } else {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Transition de vérification invalide' });
+    }
+    const updated = await client.query(
+      'UPDATE verifications SET status=$2,report=$3,updated_at=NOW() WHERE id=$1 RETURNING *',
+      [verification.id, status, report ? JSON.stringify(report) : null]
+    );
+    if (status === 'verified' || status === 'failed') {
+      const saleResult = await client.query('SELECT * FROM sales WHERE id=$1', [verification.sale_id]);
+      await insertLedger(client, saleResult.rows[0], {
+        id: `verification-${verification.id}`,
+        action: 'verification',
+        type: 'verification',
+        amount: Number(verification.fee),
+      });
+    }
+    const saleResult = await client.query('SELECT * FROM sales WHERE id=$1', [verification.sale_id]);
+    await insertLedger(client, saleResult.rows[0], {
+      id: `verification-transition-${randomUUID()}`,
+      action: `verification:${randomUUID()}`,
+      type: 'sale_transition',
+      amount: 0,
+      metadata: { verificationId: verification.id, status },
+    });
+    await client.query('COMMIT');
+    res.json(typedDoc('verifications', updated.rows[0]));
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Verification action failed:', error);
+    res.status(500).json({ error: 'Impossible de mettre à jour la vérification' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/deliveries/:id/actions', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Accès administrateur requis' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query('SELECT * FROM deliveries WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const delivery = result.rows[0];
+    if (!delivery) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Livraison introuvable' });
+    }
+    const allowed = {
+      done: ['en transit', 'livrée'],
+      fail: ['en transit', 'échec'],
+      retry: ['échec', 'en transit'],
+      return: ['échec', 'retour au vendeur'],
+    };
+    const action = req.body?.action;
+    if (!allowed[action] || allowed[action][0] !== delivery.status) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Transition de livraison invalide' });
+    }
+    const status = allowed[action][1];
+    const now = Date.now();
+    const history = [...delivery.history, { s: status, t: now }];
+    const incidents = [...delivery.incidents];
+    const attempts = action === 'retry' ? delivery.attempts + 1 : delivery.attempts;
+    const cfg = action === 'fail' ? await loadConfig(client) : null;
+    if (action === 'fail') incidents.push({ t: now, note: 'Livraison échouée', extra: Number(cfg.incidentCost || 0) });
+    const updated = await client.query(
+      `UPDATE deliveries SET status=$2,history=$3,incidents=$4,attempts=$5,updated_at=NOW()
+       WHERE id=$1 RETURNING *`,
+      [delivery.id, status, JSON.stringify(history), JSON.stringify(incidents), attempts]
+    );
+    const saleResult = await client.query('SELECT * FROM sales WHERE id=$1', [delivery.sale_id]);
+    const sale = saleResult.rows[0];
+    await insertLedger(client, sale, {
+      id: `delivery-transition-${randomUUID()}`,
+      action: `delivery:${randomUUID()}`,
+      type: 'sale_transition',
+      amount: 0,
+      metadata: { deliveryId: delivery.id, status },
+    });
+    if (action === 'fail' && Number(cfg.incidentCost || 0) > 0) {
+      await insertLedger(client, sale, {
+        id: `delivery-incident-${delivery.id}-${delivery.attempts}`,
+        action: `delivery-incident:${delivery.id}:${delivery.attempts}`,
+        type: 'delivery_cost',
+        amount: Number(cfg.incidentCost),
+        metadata: { deliveryId: delivery.id },
+      });
+    }
+    await client.query('COMMIT');
+    res.json(typedDoc('deliveries', updated.rows[0]));
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Delivery action failed:', error);
+    res.status(500).json({ error: 'Impossible de mettre à jour la livraison' });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/admin/revenue', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Accès administrateur requis' });
+  const period = String(req.query.period || 'all');
+  const category = String(req.query.category || '');
+  const vendor = String(req.query.vendor || '');
+  const type = String(req.query.type || '');
+  if (!['all', '7', '30', '90'].includes(period) ||
+      !['', 'commission', 'delivery_fee', 'delivery_cost', 'verification', 'ad', 'refund', 'payment'].includes(type)) {
+    return res.status(400).json({ error: 'Filtres de revenus invalides' });
+  }
+  const salesDateFilter = period === 'all' ? '' : `AND created_at >= NOW() - INTERVAL '${period} days'`;
+  const ledgerDateFilter = period === 'all' ? '' : `AND occurred_at >= NOW() - INTERVAL '${period} days'`;
+  const result = await pool.query(
+    `WITH filtered_sales AS (
+       SELECT * FROM sales
+       WHERE ($1='' OR category=$1) AND ($2='' OR vendor_id=$2) ${salesDateFilter}
+     ), filtered_ledger AS (
+       SELECT * FROM ledger_entries
+       WHERE status IN ('booked','cancelled','refunded')
+         AND ($1='' OR category=$1) AND ($2='' OR vendor_id=$2)
+         AND ($3='' OR entry_type=$3) ${ledgerDateFilter}
+     )
+     SELECT
+       COALESCE((SELECT SUM(subtotal) FROM filtered_sales WHERE status NOT IN ('cancelled','refunded')),0) AS gmv,
+       COALESCE((SELECT SUM(payout_amount) FROM filtered_sales WHERE escrow_status='released'),0) AS seller_payouts,
+       COUNT(*) FILTER (WHERE status NOT IN ('cancelled','refunded')) AS transactions,
+       COALESCE((SELECT SUM(amount) FROM filtered_ledger WHERE entry_type='commission' AND status='booked'),0) AS commissions,
+       COALESCE((SELECT SUM(amount) FROM filtered_ledger WHERE entry_type='delivery_fee' AND status='booked'),0) AS delivery_fees,
+       COALESCE((SELECT SUM(amount) FROM filtered_ledger WHERE entry_type='verification' AND status='booked'),0) AS verification_fees,
+       COALESCE((SELECT SUM(amount) FROM filtered_ledger WHERE entry_type='ad' AND status='booked'),0) AS ad_revenue,
+       COALESCE((SELECT SUM(amount) FROM filtered_ledger WHERE entry_type='delivery_cost' AND status='booked'),0) AS logistics_costs,
+       COALESCE((SELECT SUM(amount) FROM filtered_ledger WHERE entry_type='refund'),0) AS refunds,
+       COALESCE((SELECT SUM(amount) FROM filtered_ledger WHERE entry_type='commission' AND status IN ('cancelled','refunded')),0) AS cancelled_commissions
+     FROM filtered_sales`,
+    [category, vendor, type]
+  );
+  const entries = await pool.query(
+    `SELECT * FROM ledger_entries
+     WHERE ($1='' OR category=$1) AND ($2='' OR vendor_id=$2) AND ($3='' OR entry_type=$3)
+       ${ledgerDateFilter}
+     ORDER BY occurred_at DESC LIMIT 100`,
+    [category, vendor, type]
+  );
+  const row = result.rows[0];
+  const commissions = Number(row.commissions);
+  const deliveryFees = Number(row.delivery_fees);
+  const verificationFees = Number(row.verification_fees);
+  const adRevenue = Number(row.ad_revenue);
+  const logisticsCosts = Number(row.logistics_costs);
+  res.json({
+    gmv: Number(row.gmv),
+    sellerPayouts: Number(row.seller_payouts),
+    transactions: Number(row.transactions),
+    commissions,
+    deliveryFees,
+    verificationFees,
+    adRevenue,
+    logisticsCosts,
+    revenue: commissions + deliveryFees + verificationFees + adRevenue,
+    margin: commissions + deliveryFees + verificationFees + adRevenue - logisticsCosts,
+    refunds: Number(row.refunds),
+    cancelledCommissions: Number(row.cancelled_commissions),
+    entries: entries.rows.map(entry => typedDoc('ledger', entry)),
+  });
 });
 
 app.get('/api/orders', authRequired, async (req, res) => {
@@ -643,6 +1391,13 @@ app.use((req, res) => {
   } else {
     res.status(404).json({ error: 'Route introuvable' });
   }
+});
+
+app.use((error, _req, res, next) => {
+  if (res.headersSent) return next(error);
+  console.error('Unhandled request error:', error);
+  res.status(error.message === 'Origine CORS non autorisée' ? 403 : 500)
+    .json({ error: 'Erreur interne du serveur' });
 });
 
 app.listen(port, '0.0.0.0', () => {
