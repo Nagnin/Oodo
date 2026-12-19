@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS collection_docs (
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
 CREATE INDEX IF NOT EXISTS idx_products_shop ON products(shop_id);
 CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders(buyer_id);
+CREATE INDEX IF NOT EXISTS idx_shops_owner ON shops(owner_id);
+CREATE INDEX IF NOT EXISTS idx_products_owner_shop ON products(shop_id);
+CREATE INDEX IF NOT EXISTS idx_collection_docs_collection_id ON collection_docs(collection, id);
 
 -- Revocation des sessions / tokens
 CREATE TABLE IF NOT EXISTS revoked_tokens (

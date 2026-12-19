@@ -203,6 +203,56 @@ async function authRequired(req, res, next) {
   next();
 }
 
+function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user || !allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({ error: 'Accès non autorisé pour votre rôle' });
+    }
+    next();
+  };
+}
+
+async function requireOwnership(resourceType, idFromParam = true) {
+  return async (req, res, next) => {
+    if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+    const userId = req.user.sub;
+    let resourceId;
+    if (idFromParam) {
+      resourceId = String(req.params.id || req.params.resourceId || '');
+    } else {
+      resourceId = String(req.body.id || '');
+    }
+    if (!resourceId) return res.status(400).json({ error: 'Identifiant de ressource requis' });
+
+    let ownerId = null;
+    try {
+      if (resourceType === 'products') {
+        const r = await pool.query('SELECT shop_id FROM products WHERE id=$1', [resourceId]);
+        if (!r.rows[0]) return res.status(404).json({ error: 'Produit introuvable' });
+        const s = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [r.rows[0].shop_id]);
+        ownerId = s.rows[0]?.owner_id || null;
+      } else if (resourceType === 'shops') {
+        const r = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [resourceId]);
+        if (!r.rows[0]) return res.status(404).json({ error: 'Boutique introuvable' });
+        ownerId = r.rows[0].owner_id;
+      } else if (resourceType === 'orders') {
+        const r = await pool.query('SELECT buyer_id FROM orders WHERE id=$1', [resourceId]);
+        if (!r.rows[0]) return res.status(404).json({ error: 'Commande introuvable' });
+        ownerId = r.rows[0].buyer_id;
+      } else {
+        return res.status(500).json({ error: 'Type de ressource non supporté' });
+      }
+    } catch {
+      return res.status(500).json({ error: 'Erreur de vérification de propriété' });
+    }
+
+    if (ownerId && ownerId.toString() !== userId.toString()) {
+      return res.status(403).json({ error: 'Cette ressource ne vous appartient pas' });
+    }
+    next();
+  };
+}
+
 async function dbReady() {
   if (!pool) return false;
   try {
@@ -356,11 +406,37 @@ app.get('/api/products', async (req, res) => {
   res.json(result.rows);
 });
 
-app.post('/api/products', authRequired, async (req, res) => {
+app.post('/api/products', authRequired, requireRole('vendor', 'admin'), async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
-  if (!['vendor', 'admin'].includes(req.user.role)) return res.status(403).json({ error: 'Accès vendeur requis' });
   const { id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data } = req.body;
-  if (!id || !name?.trim() || !category || price == null) return res.status(400).json({ error: 'Produit incomplet' });
+  if (!name?.trim() || !category || price == null) return res.status(400).json({ error: 'Produit incomplet' });
+
+  // Déterminer le shop cible et vérifier qu'il appartient à l'utilisateur connecté
+  let targetShopId = shop_id || null;
+  if (!targetShopId) {
+    const shops = await pool.query("SELECT id FROM shops WHERE owner_id=$1 LIMIT 1", [req.user.sub]);
+    if (!shops.rows[0]) return res.status(400).json({ error: "Aucune boutique associée à votre compte" });
+    targetShopId = shops.rows[0].id;
+  } else {
+    const shop = await pool.query("SELECT owner_id FROM shops WHERE id=$1", [targetShopId]);
+    if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+      return res.status(403).json({ error: "Cette boutique ne vous appartient pas" });
+    }
+  }
+
+  let productId = id;
+  if (productId) {
+    const existing = await pool.query("SELECT shop_id FROM products WHERE id=$1", [productId]);
+    if (existing.rows[0]) {
+      const shop = await pool.query("SELECT owner_id FROM shops WHERE id=$1", [existing.rows[0].shop_id]);
+      if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+        return res.status(403).json({ error: "Ce produit ne vous appartient pas" });
+      }
+    }
+  } else {
+    productId = crypto.randomUUID();
+  }
+
   const result = await pool.query(
     `INSERT INTO products (id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
@@ -369,7 +445,7 @@ app.post('/api/products', authRequired, async (req, res) => {
        condition=EXCLUDED.condition, city=EXCLUDED.city, stock=EXCLUDED.stock,
        data=EXCLUDED.data, updated_at=NOW()
      RETURNING *`,
-    [id, shop_id || null, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', stock || 0, data || {}]
+    [productId, targetShopId, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', stock || 0, data || {}]
   );
   res.status(201).json(result.rows[0]);
 });
@@ -414,8 +490,20 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
       return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
     }
   }
-  if (collection === 'shops' && doc.owner !== req.user.sub) {
-    return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+  if (collection === 'shops' && req.user.role !== 'admin') {
+    const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [id]);
+    if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+      return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+    }
+  }
+  if (collection === 'products' && req.user.role !== 'admin') {
+    const product = await pool.query('SELECT shop_id FROM products WHERE id=$1', [id]);
+    if (product.rows[0]) {
+      const shop = await pool.query('SELECT owner_id FROM shops WHERE id=$1', [product.rows[0].shop_id]);
+      if (!shop.rows[0] || shop.rows[0].owner_id.toString() !== req.user.sub.toString()) {
+        return res.status(403).json({ error: 'Ce produit ne vous appartient pas' });
+      }
+    }
   }
   if (['products', 'payouts', 'campaigns', 'adstats', 'sales'].includes(collection) && req.user.role !== 'admin') {
     const shopIds = await ownedShopIds(req.user.sub);
@@ -841,9 +929,23 @@ app.post('/api/orders', authRequired, async (req, res) => {
 
 app.get('/api/orders', authRequired, async (req, res) => {
   if (!pool) return res.json([]);
-  const result = req.user.role === 'admin'
-    ? await pool.query('SELECT * FROM orders ORDER BY created_at DESC')
-    : await pool.query('SELECT * FROM orders WHERE buyer_id=$1 ORDER BY created_at DESC', [req.user.sub]);
+  let result;
+  if (req.user.role === 'admin') {
+    result = await pool.query('SELECT * FROM orders ORDER BY created_at DESC');
+  } else if (req.user.role === 'vendor') {
+    const shopIds = await ownedShopIds(req.user.sub);
+    result = await pool.query(`
+      SELECT DISTINCT o.* FROM orders o
+      WHERE EXISTS (
+        SELECT 1 FROM jsonb_array_elements(o.items) AS item
+        JOIN products p ON p.id = (item->>'id')
+        WHERE p.shop_id = ANY($1::text[])
+      )
+      ORDER BY o.created_at DESC
+    `, [shopIds]);
+  } else {
+    result = await pool.query('SELECT * FROM orders WHERE buyer_id=$1 ORDER BY created_at DESC', [req.user.sub]);
+  }
   res.json(result.rows);
 });
 
@@ -856,12 +958,30 @@ app.get('/api/carts/me', authRequired, async (req, res) => {
 app.put('/api/carts/me', authRequired, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   if (!Array.isArray(req.body.items)) return res.status(400).json({ error: 'items doit être un tableau' });
+  const normalized = [];
+  for (const it of req.body.items) {
+    const id = String(it?.id || '').trim();
+    const qty = Number(it?.quantity ?? it?.q ?? 0);
+    if (!id || !Number.isInteger(qty) || qty < 1 || qty > 99) {
+      return res.status(400).json({ error: 'Article de panier invalide' });
+    }
+    normalized.push({ id, quantity: qty });
+  }
+  if (normalized.length > 0) {
+    const ids = normalized.map(i => i.id);
+    const exists = await pool.query('SELECT id FROM products WHERE id = ANY($1::text[])', [ids]);
+    const existingIds = new Set(exists.rows.map(r => r.id));
+    const missing = normalized.filter(i => !existingIds.has(i.id));
+    if (missing.length) {
+      return res.status(400).json({ error: 'Certains produits du panier sont introuvables' });
+    }
+  }
   await pool.query(
     `INSERT INTO carts (user_id, items) VALUES ($1,$2)
      ON CONFLICT (user_id) DO UPDATE SET items=EXCLUDED.items, updated_at=NOW()`,
-    [req.user.sub, JSON.stringify(req.body.items)]
+    [req.user.sub, JSON.stringify(normalized)]
   );
-  res.json({ items: req.body.items });
+  res.json({ items: normalized });
 });
 
 app.use(express.static(frontendRoot));
