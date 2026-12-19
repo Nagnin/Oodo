@@ -139,6 +139,37 @@ function validateCollectionUpdate(collection, role, doc) {
   return errors;
 }
 
+/* -------------------- Filtrage des collections publiques -------------------- */
+// Champs exposés publiquement par collection (tout le reste est masqué)
+const PUBLIC_FIELDS = {
+  products: ['id', 'name', 'subtitle', 'category', 'price', 'old_price', 'condition', 'city', 'stock', 'data'],
+  shops: ['id', 'name', 'city', 'is_pro', 'description'],
+  reviews: ['rating', 'text', 'created_at'],
+};
+
+// Champs sensibles jamais exposés publiquement (même si présents dans le doc)
+const FORBIDDEN_PUBLIC_FIELDS = ['owner_id', 'owner', 'buyer', 'password_hash', 'token', 'secret', 'commissionRate', 'verifRate', 'tariffs', 'partners', 'incidentCost', 'commission', 'payout', 'escrow_status'];
+
+function sanitizePublicDocument(collection, doc) {
+  if (!doc || typeof doc !== 'object') return doc;
+  const allowed = PUBLIC_FIELDS[collection];
+  if (!allowed) {
+    // Collection non listée comme publique : ne rien exposer
+    return null;
+  }
+  const sanitized = {};
+  for (const field of allowed) {
+    if (doc[field] !== undefined) {
+      sanitized[field] = doc[field];
+    }
+  }
+  // Supprimer tout champ sensible résiduel
+  for (const forbidden of FORBIDDEN_PUBLIC_FIELDS) {
+    delete sanitized[forbidden];
+  }
+  return sanitized;
+}
+
 async function auditLog(userId, action, resource, resourceId, req) {
   if (!pool) return;
   try {
@@ -579,7 +610,7 @@ app.get('/api/products', async (req, res) => {
   values.push(Math.min(Number(limit) || 40, 100));
   const sql = `SELECT * FROM products${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT $${values.length}`;
   const result = await pool.query(sql, values);
-  res.json(result.rows);
+  res.json(result.rows.map(row => sanitizePublicDocument('products', row)));
 });
 
 app.post('/api/products', authRequired, requireRole('vendor', 'admin'), mutationLimiter, async (req, res) => {
@@ -904,12 +935,17 @@ app.put('/api/collections/sales/:id', authRequired, mutationLimiter, async (req,
 app.get('/api/collections/:collection', async (req, res) => {
   if (!pool) return res.json([]);
   const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
-  if (['products', 'shops', 'reviews', 'config'].includes(collection)) {
+  // Collections publiques : accès sans auth, mais champs filtrés
+  if (['products', 'shops', 'reviews'].includes(collection)) {
     const result = await pool.query(
       'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
       [collection]
     );
-    return res.json(result.rows.map(row => row.doc));
+    return res.json(result.rows.map(row => sanitizePublicDocument(collection, row.doc)));
+  }
+  // Configuration : paramètres administratifs, jamais exposés publiquement
+  if (collection === 'config') {
+    return res.status(401).json({ error: 'Authentification requise' });
   }
   if (!req.headers.authorization?.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authentification requise' });
@@ -946,7 +982,7 @@ app.get('/api/collections/:collection', async (req, res) => {
   } else {
     return res.status(403).json({ error: 'Accès non autorisé' });
   }
-  res.json(result.rows.map(row => row.doc));
+  res.json(result.rows.map(row => sanitizePublicDocument(collection, row.doc) || row.doc));
 });
 
 const PAYMENT_METHODS = ['Orange Money', 'MTN MoMo', 'Moov Money', 'Wave', 'Carte bancaire', 'À la livraison'];
