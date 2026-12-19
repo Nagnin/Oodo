@@ -94,12 +94,134 @@ CREATE TABLE IF NOT EXISTS collection_docs (
   PRIMARY KEY (collection, id)
 );
 
+CREATE TABLE IF NOT EXISTS vendor_orders (
+  id VARCHAR(120) PRIMARY KEY,
+  order_id VARCHAR(40) NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  vendor_id VARCHAR(80) NOT NULL,
+  buyer_first_name VARCHAR(120),
+  commune VARCHAR(80),
+  subtotal NUMERIC(12,2) NOT NULL DEFAULT 0,
+  shipping NUMERIC(12,2) NOT NULL DEFAULT 0,
+  shipping_cost NUMERIC(12,2) NOT NULL DEFAULT 0,
+  verification_fee NUMERIC(12,2) NOT NULL DEFAULT 0,
+  discount NUMERIC(12,2) NOT NULL DEFAULT 0,
+  total NUMERIC(12,2) NOT NULL DEFAULT 0,
+  commission NUMERIC(12,2) NOT NULL DEFAULT 0,
+  payout NUMERIC(12,2) NOT NULL DEFAULT 0,
+  delivery_mode VARCHAR(40) NOT NULL,
+  status VARCHAR(40) NOT NULL DEFAULT 'pending',
+  escrow_status VARCHAR(40) NOT NULL DEFAULT 'held',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (order_id, vendor_id),
+  UNIQUE (id, order_id)
+);
+
+CREATE TABLE IF NOT EXISTS order_items (
+  id VARCHAR(180) PRIMARY KEY,
+  order_id VARCHAR(40) NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  vendor_order_id VARCHAR(120) NOT NULL,
+  position INTEGER NOT NULL CHECK (position > 0),
+  product_id VARCHAR(80) NOT NULL,
+  product_name TEXT NOT NULL,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+  item_option VARCHAR(80) NOT NULL DEFAULT '',
+  category VARCHAR(80) NOT NULL DEFAULT '',
+  verification BOOLEAN NOT NULL DEFAULT FALSE,
+  UNIQUE (vendor_order_id, position),
+  FOREIGN KEY (vendor_order_id, order_id)
+    REFERENCES vendor_orders(id, order_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
 CREATE INDEX IF NOT EXISTS idx_products_shop ON products(shop_id);
 CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders(buyer_id);
 CREATE INDEX IF NOT EXISTS idx_shops_owner ON shops(owner_id);
 CREATE INDEX IF NOT EXISTS idx_products_owner_shop ON products(shop_id);
 CREATE INDEX IF NOT EXISTS idx_collection_docs_collection_id ON collection_docs(collection, id);
+CREATE INDEX IF NOT EXISTS idx_vendor_orders_vendor_created ON vendor_orders(vendor_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vendor_orders_order ON vendor_orders(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_vendor_order ON order_items(vendor_order_id);
+
+INSERT INTO vendor_orders (
+  id, order_id, vendor_id, buyer_first_name, commune, subtotal, shipping, shipping_cost,
+  verification_fee, discount, total, commission, payout, delivery_mode, status, escrow_status
+)
+SELECT cd.id, o.id, COALESCE(NULLIF(cd.doc->>'vendor', ''), 'unknown'),
+       cd.doc->>'buyerFirst', cd.doc->>'commune',
+       CASE WHEN cd.doc->>'sub' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'sub')::numeric ELSE 0 END,
+       CASE WHEN cd.doc->>'ship' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'ship')::numeric ELSE 0 END,
+       CASE WHEN cd.doc->>'shipCost' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'shipCost')::numeric ELSE 0 END,
+       CASE WHEN cd.doc->>'verFee' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'verFee')::numeric ELSE 0 END,
+       CASE WHEN cd.doc->>'discount' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'discount')::numeric ELSE 0 END,
+       CASE WHEN cd.doc->>'total' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'total')::numeric ELSE 0 END,
+       CASE WHEN cd.doc->>'commission' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'commission')::numeric ELSE 0 END,
+       CASE WHEN cd.doc->>'payout' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (cd.doc->>'payout')::numeric ELSE 0 END,
+       COALESCE(NULLIF(cd.doc->>'mode', ''), o.delivery_mode),
+       COALESCE(NULLIF(cd.doc->>'status', ''), 'pending'),
+       COALESCE(NULLIF(cd.doc->>'escrow', ''), NULLIF(cd.doc->>'escrow_status', ''), 'none')
+FROM collection_docs cd
+JOIN orders o ON o.id = cd.doc->>'orderId'
+WHERE cd.collection = 'sales'
+ON CONFLICT (id) DO NOTHING;
+
+UPDATE orders o
+SET status = order_summary.status,
+    escrow_status = order_summary.escrow_status,
+    updated_at = NOW()
+FROM (
+  SELECT order_id,
+         CASE
+           WHEN COUNT(DISTINCT status)=1 THEN MIN(status)
+           WHEN BOOL_AND(status IN ('cancelled', 'refunded', 'delivered', 'released'))
+             THEN 'partially_completed'
+           WHEN BOOL_OR(status='dispute') THEN 'dispute'
+           WHEN BOOL_OR(status IN ('shipped', 'delivered', 'released'))
+             THEN 'partially_shipped'
+           WHEN BOOL_OR(status IN ('cancelled', 'refunded'))
+             THEN 'partially_completed'
+           WHEN BOOL_OR(status IN ('paid', 'preparing')) THEN 'processing'
+           ELSE 'pending'
+         END AS status,
+         CASE
+           WHEN COUNT(DISTINCT escrow_status)=1 THEN MIN(escrow_status)
+           WHEN BOOL_OR(escrow_status='frozen') THEN 'frozen'
+           ELSE 'partial'
+         END AS escrow_status
+  FROM vendor_orders
+  GROUP BY order_id
+) AS order_summary
+WHERE o.id = order_summary.order_id
+  AND (o.status IS DISTINCT FROM order_summary.status
+    OR o.escrow_status IS DISTINCT FROM order_summary.escrow_status);
+
+INSERT INTO order_items (
+  id, order_id, vendor_order_id, position, product_id, product_name, quantity,
+  unit_price, item_option, category, verification
+)
+SELECT cd.id || ':' || item.ordinality::text, vo.order_id, vo.id, item.ordinality::integer,
+       item.value->>'id', COALESCE(item.value->>'name', item.value->>'id'),
+       (item.value->>'q')::integer,
+       CASE
+         WHEN item.value->>'price' ~ '^-?[0-9]+([.][0-9]+)?$'
+           THEN GREATEST((item.value->>'price')::numeric, 0)
+         ELSE 0
+       END,
+       COALESCE(item.value->>'opt', ''),
+       COALESCE(item.value->>'cat', ''),
+       item.value->>'ver' = 'true'
+FROM collection_docs cd
+JOIN vendor_orders vo ON vo.id = cd.id
+CROSS JOIN LATERAL jsonb_array_elements(
+  CASE WHEN jsonb_typeof(cd.doc->'items') = 'array' THEN cd.doc->'items' ELSE '[]'::jsonb END
+) WITH ORDINALITY AS item(value, ordinality)
+WHERE cd.collection = 'sales'
+  AND item.value->>'id' IS NOT NULL
+  AND (item.value->>'q') ~ '^[1-9][0-9]{0,9}$'
+  AND (item.value->>'q')::numeric <= 2147483647
+ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS stock_reservations (
   sale_id VARCHAR(120) NOT NULL,

@@ -108,14 +108,30 @@ Le dispositif de sécurité est détaillé dans `SECURITY.md` :
 | `POST` | `/api/auth/logout-all` | Déconnexion de tous les appareils | Oui |
 | `GET` | `/api/products` | Catalogue des produits | Non |
 | `POST` | `/api/products` | Créer / mettre à jour un produit | Oui (vendeur/admin) |
-| `GET` | `/api/orders` | Commandes de l’utilisateur | Oui |
-| `POST` | `/api/orders` | Créer une commande | Oui |
+| `GET` | `/api/orders` | Commandes principales ou commandes vendeur selon le rôle | Oui |
+| `POST` | `/api/orders` | Créer une commande multi-vendeurs | Oui (acheteur/admin) |
 | `GET` | `/api/carts/me` | Panier de l’utilisateur | Oui |
 | `PUT` | `/api/carts/me` | Mettre à jour le panier | Oui |
 | `GET` | `/api/collections/:collection` | Lire une collection | Selon collection |
 | `PUT` | `/api/collections/:collection/:id` | Mettre à jour un document | Oui (selon propriété) |
 
 La migration PostgreSQL est lancée automatiquement au démarrage Docker. L’inscription et la connexion utilisent le téléphone et un mot de passe (8 caractères minimum). Les commandes sont enregistrées dans PostgreSQL et associées au compte connecté.
+
+## Commandes multi-vendeurs
+
+Un achat crée une commande principale (`orders`), une commande vendeur par
+boutique (`vendor_orders`) et des lignes détaillées (`order_items`), dans la
+même transaction. La commande principale conserve tous les articles, le total
+global et un statut agrégé; chaque commande vendeur garde ses propres articles,
+montants et statut indépendant. Les anciennes ventes sont reprises par la
+migration PostgreSQL.
+
+L’acheteur et l’administrateur peuvent consulter la commande principale et ses
+sous-commandes. La route `GET /api/orders` ne renvoie à un vendeur que les
+commandes de ses boutiques et leurs articles; elle ne révèle ni l’adresse
+complète, ni les articles des autres vendeurs, ni l’identifiant du compte
+acheteur. Les changements de statut d’une sous-commande et le recalcul du statut
+global sont enregistrés atomiquement.
 
 ## Gestion du stock
 

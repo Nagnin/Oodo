@@ -985,8 +985,10 @@ R['vendeur-parametres']=()=>vWrap('vendeur-parametres','Paramètres',`<div class
 /* ====== Couche données : base de données partagée (db) avec repli local ====== */
 const COLL=['sales','payouts','reviews','shops','products','config','ledger','verifications','deliveries','campaigns','adstats'];
 const DATA={};COLL.forEach(k=>DATA[k]=[]);
+DATA.orders=[];
 if(!S.local)S.local={};
 Object.keys(DATA).forEach(k=>{if(S.local[k])DATA[k]=S.local[k]});
+DATA.orders=[];
 const BASE_P=PRODUCTS.slice(),BASE_V=VEND.slice();
 let DBH=null,UID=S.user?.id||null,CANW=true,ADMIN=S.user?.role==='admin',MODE='api';
 const KIND={'telephones-accessoires':'phone','informatique-bureautique':'laptop','electronique-tv':'tv','mode-beaute':'dress','maison-deco':'sofa','sport-loisirs':'ball','enfants-bebes':'puzzle','auto-moto':'battery','agroalimentaire':'food','artisanat':'craft'};
@@ -1083,7 +1085,9 @@ const dfmt=t=>new Date(t).toLocaleDateString('fr-FR',{day:'numeric',month:'short
 const tfmt=t=>new Date(t).toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
 const myShop=()=>S.user?.shop||'techzone';
 const vst=v=>v.rate?stars(v.rate):'<span class="pill">Nouvelle boutique</span>';
-function ordersOf(list){const m={};list.forEach(s=>(m[s.orderId]=m[s.orderId]||[]).push(s));return Object.entries(m).map(([id,ss])=>({id,ss,at:Math.max(...ss.map(x=>x.createdAt)),total:ss.reduce((a,x)=>a+x.total,0)})).sort((a,b)=>b.at-a.at)}
+function aggregateOrderStatus(sales){const statuses=sales.map(s=>s.status),distinct=[...new Set(statuses)],terminal=['cancelled','refunded','delivered','released'];if(!statuses.length)return'pending';if(distinct.length===1)return statuses[0];if(statuses.every(s=>terminal.includes(s)))return'partially_completed';if(statuses.includes('dispute'))return'dispute';if(statuses.some(s=>['shipped','delivered','released'].includes(s)))return'partially_shipped';if(statuses.some(s=>['cancelled','refunded'].includes(s)))return'partially_completed';if(statuses.some(s=>['paid','preparing'].includes(s)))return'processing';return'pending'}
+const orderStatusText=status=>({processing:'Traitement par les vendeurs',partially_shipped:'Expédition partielle',partially_completed:'Certaines sous-commandes sont terminées',released:'Commande terminée'}[status]||STL[status]?.[0]||'En cours');
+function ordersOf(list){const m={};list.forEach(s=>(m[s.orderId]=m[s.orderId]||[]).push(s));return Object.entries(m).map(([id,ss])=>{const order=DATA.orders.find(x=>x.id===id);return{id,ss,at:order?new Date(order.created_at).getTime():Math.max(...ss.map(x=>x.createdAt)),total:order?Number(order.total):ss.reduce((a,x)=>a+x.total,0),status:aggregateOrderStatus(ss)}}).sort((a,b)=>b.at-a.at)}
 async function syncApiData(){
  const [orders,shops,products,reviews,sales]=await Promise.all([
   apiRequest('/orders'),
@@ -1092,6 +1096,7 @@ async function syncApiData(){
   apiRequest('/collections/reviews'),
   apiRequest('/collections/sales')
  ]);
+ DATA.orders=S.user?.role==='vendor'?[]:orders;
  DATA.shops=shops;DATA.products=products;DATA.reviews=reviews;
  DATA.sales=sales.length?sales:orders.flatMap(order=>order.data?.sales||[]);
  DATA.verifications=orders.flatMap(order=>order.data?.verifications||[]);
@@ -1137,11 +1142,11 @@ ${verBlock(s)}${dvBlock(s)}<div class="note" style="margin:10px 0">Commission Oo
 <ol class="tl">${s.hist.map(h=>`<li class="done"><span class="dot">${ic('check')}</span><div><b>${STL[h.s][0]}</b> <span class="mut">· ${tfmt(h.t)} · ${esc(h.by)}</span><div class="mut" style="font-size:13px">${(ESL[h.e]||ESL.none)[0]}</div></div></li>`).join('')}</ol>
 <div style="display:flex;gap:8px;flex-wrap:wrap">${role==='buyer'?buyerActs(s):''}</div></div>`}
 /* ====== Espace acheteur ====== */
-const ordTable=()=>{const o=ordersOf(mySales());return o.length?`<div class="panel tw"><table><thead><tr><th>N°</th><th>Date</th><th>Vendeurs et statuts</th><th>Total</th></tr></thead><tbody>${o.map(x=>`<tr><td><a class="or" href="#compte-commande-${x.id}"><b>${x.id}</b></a></td><td>${dfmt(x.at)}</td><td>${x.ss.map(s=>`<div>${esc(s.vendorName)} ${spill(s.status)}</div>`).join('')}</td><td>${fmt(x.total)}</td></tr>`).join('')}</tbody></table></div>`:`<div class="panel">${empty('box','Aucune commande','Vos commandes apparaîtront ici après votre premier achat.',`<a class="btn" href="#accueil">Découvrir les produits</a>`)}</div>`};
+const ordTable=()=>{const o=ordersOf(mySales());return o.length?`<div class="panel tw"><table><thead><tr><th>N°</th><th>Date</th><th>Statut global / vendeurs</th><th>Total</th></tr></thead><tbody>${o.map(x=>`<tr><td><a class="or" href="#compte-commande-${x.id}"><b>${x.id}</b></a></td><td>${dfmt(x.at)}</td><td><div><b>${esc(orderStatusText(x.status))}</b></div>${x.ss.map(s=>`<div>${esc(s.vendorName)} ${spill(s.status)}</div>`).join('')}</td><td>${fmt(x.total)}</td></tr>`).join('')}</tbody></table></div>`:`<div class="panel">${empty('box','Aucune commande','Vos commandes apparaîtront ici après votre premier achat.',`<a class="btn" href="#accueil">Découvrir les produits</a>`)}</div>`};
 const points=()=>mySales().filter(s=>s.status==='delivered').reduce((a,s)=>a+Math.floor(s.sub/1000),0);
 R.compte=()=>{const o=ordersOf(mySales());return accWrap('compte','Tableau de bord',`<div class="kpi"><div><small>Commandes</small><b>${o.length}</b></div><div><small>Points fidélité</small><b>${points()}</b></div><div><small>Favoris</small><b>${S.favs.length}</b></div><div><small>En cours</small><b>${mySales().filter(s=>['paid','preparing','shipped'].includes(s.status)).length}</b></div></div><h3 style="margin-bottom:10px">Dernières commandes</h3>${ordTable()}`)};
 R['compte-commandes']=()=>accWrap('compte-commandes','Mes commandes',ordTable());
-function orderPage(id){const ss=mySales().filter(s=>s.orderId===id);if(!ss.length)return R['404']();return accWrap('compte-commandes','Commande '+id,`<p class="mut">Passée le ${dfmt(ss[0].createdAt)} · un statut par vendeur, car chaque vendeur expédie séparément.</p>${ss.map(s=>saleBlock(s,'buyer')).join('')}<div class="note">${ic('lock')} Votre paiement reste bloqué par Oodo tant que vous n'avez pas confirmé la réception, puis il est reversé au vendeur.</div>`)}
+function orderPage(id){const ss=mySales().filter(s=>s.orderId===id);if(!ss.length)return R['404']();const order=DATA.orders.find(o=>o.id===id),globalStatus=aggregateOrderStatus(ss);return accWrap('compte-commandes','Commande '+id,`<div class="panel" style="margin-bottom:14px"><div class="bar"><b>Commande principale · ${esc(id)}</b><span>${esc(orderStatusText(globalStatus))}</span></div><div class="sum"><span>Total global de l’achat</span><b>${fmt(order?.total??ss.reduce((a,s)=>a+s.total,0))}</b></div><p class="mut">Passée le ${dfmt(order?new Date(order.created_at).getTime():ss[0].createdAt)} · ${ss.length} commande${ss.length===1?'':'s'} vendeur${ss.length===1?'':'s'}, avec un statut indépendant pour chacune.</p></div>${ss.map(s=>saleBlock(s,'buyer')).join('')}<div class="note">${ic('lock')} Votre paiement reste bloqué par Oodo tant que vous n'avez pas confirmé la réception, puis il est reversé au vendeur.</div>`)}
 R['compte-fidelite']=()=>accWrap('compte-fidelite','Points fidélité',`<div class="panel"><div class="kpi" style="grid-template-columns:repeat(3,1fr)"><div><small>Solde</small><b>${points()} pts</b></div><div><small>Valeur</small><b>${fmt(points()*10)}</b></div><div><small>Niveau</small><b>${points()>=1000?'Or':points()>=300?'Argent':'Bronze'}</b></div></div><p>Les points sont crédités à la livraison confirmée : 1 point par tranche de 1 000 FCFA d'achat.</p><a class="btn" href="#fidelite">Comment ça marche</a></div>`);
 R['compte-avis']=()=>{const items=[];mySales().filter(s=>s.status==='delivered').forEach(s=>s.items.forEach(i=>{if(!DATA.reviews.some(r=>r.id===i.id+'-'+myId()))items.push(i)}));
 return accWrap('compte-avis','Avis à laisser',`<div class="panel">${items.map(i=>{const p=P(i.id);return `<div class="line"><div class="im">${p?pim(p):''}</div><div><b>${esc(i.name)}</b><div class="mut">Reçu</div></div><a class="btn sm" href="#produit-${i.id}">Donner mon avis</a></div>`}).join('')||'<p>Aucun produit à évaluer pour le moment.</p>'}<p class="note">Seuls les acheteurs ayant reçu le produit peuvent laisser un avis.</p></div>`)};
@@ -1435,6 +1440,7 @@ return{id:oid+'-'+vid,orderId:oid,buyer:myId(),buyerFirst:(C.nom||S.user.name).s
    promo_code:S.promo||'',
    items:c.lines.map(l=>({id:l.id,quantity:l.q,option:l.opt||'',ver:!!(l.ver&&canVerify(l.p))}))
   })});
+  DATA.orders=[res,...DATA.orders.filter(order=>order.id!==res.id)];
   const srvSales=((res&&res.data&&res.data.sales)||[]);
   const srvVer=((res&&res.data&&res.data.verifications)||[]);
   if(srvSales.length){DATA.sales.push(...srvSales);S.local.sales=DATA.sales}

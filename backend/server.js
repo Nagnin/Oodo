@@ -16,6 +16,10 @@ import {
   reservationActionForSaleStatus,
   sumRequestedByProduct,
 } from './inventory.js';
+import {
+  aggregateVendorEscrowStatus,
+  aggregateVendorStatus,
+} from './order-status.js';
 
 const app = express();
 app.set('trust proxy', true);
@@ -888,6 +892,50 @@ async function updateSaleStatus(req, res, id, doc) {
   try {
     await client.query('BEGIN');
     inTransaction = true;
+    const preview = await client.query(
+      "SELECT doc FROM collection_docs WHERE collection='sales' AND id=$1",
+      [id]
+    );
+    if (!preview.rows[0]) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(404).json({ error: 'Vente introuvable' });
+    }
+
+    const previewDoc = preview.rows[0].doc || {};
+    if (req.user.role === 'buyer' && String(previewDoc.buyer) !== String(req.user.sub)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
+    }
+    if (req.user.role === 'vendor'
+      && !(await ownedShopIds(req.user.sub)).includes(previewDoc.vendor)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
+    }
+
+    const productIds = [...new Set(
+      (Array.isArray(previewDoc.items) ? previewDoc.items : [])
+        .map(item => String(item?.id || ''))
+        .filter(Boolean)
+    )].sort();
+    if (productIds.length) {
+      await client.query(
+        'SELECT id FROM products WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',
+        [productIds]
+      );
+      await client.query(
+        `SELECT id FROM collection_docs
+         WHERE collection='products' AND id=ANY($1::text[])
+         ORDER BY id FOR UPDATE`,
+        [productIds]
+      );
+    }
+    const previewOrderId = previewDoc.orderId;
+    const parentOrder = previewOrderId
+      ? await client.query('SELECT id FROM orders WHERE id=$1 FOR UPDATE', [previewOrderId])
+      : { rows: [] };
     const result = await client.query(
       "SELECT doc FROM collection_docs WHERE collection='sales' AND id=$1 FOR UPDATE",
       [id]
@@ -905,12 +953,8 @@ async function updateSaleStatus(req, res, id, doc) {
       return res.status(403).json({ error: 'Cette commande ne vous appartient pas' });
     }
     if (req.user.role === 'vendor') {
-      const shops = await client.query(
-        `SELECT id FROM collection_docs
-         WHERE collection='shops' AND doc->>'owner'=$1`,
-        [String(req.user.sub)]
-      );
-      if (!shops.rows.some(shop => shop.id === oldDoc.vendor)) {
+      const shopIds = await ownedShopIds(req.user.sub);
+      if (!shopIds.includes(oldDoc.vendor)) {
         await client.query('ROLLBACK');
         inTransaction = false;
         return res.status(403).json({ error: 'Cette vente ne concerne pas votre boutique' });
@@ -956,16 +1000,17 @@ async function updateSaleStatus(req, res, id, doc) {
       }
     }
 
-    const productIds = [...new Set(
-      (Array.isArray(oldDoc.items) ? oldDoc.items : [])
-        .map(item => String(item?.id || ''))
-        .filter(Boolean)
-    )].sort();
+    const vendorOrder = await client.query(
+      'SELECT id FROM vendor_orders WHERE id=$1 FOR UPDATE',
+      [id]
+    );
+    if (parentOrder.rows[0] && !vendorOrder.rows[0]) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return res.status(409).json({ error: 'La commande vendeur est introuvable' });
+    }
+
     if (productIds.length) {
-      await client.query(
-        'SELECT id FROM products WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',
-        [productIds]
-      );
       await expireStockReservations(client, productIds);
     }
     const reservations = await client.query(
@@ -1034,9 +1079,22 @@ async function updateSaleStatus(req, res, id, doc) {
       "UPDATE collection_docs SET doc=$1, updated_at=NOW() WHERE collection='sales' AND id=$2 RETURNING doc",
       [JSON.stringify(updated), id]
     );
+    if (vendorOrder.rows[0]) {
+      await client.query(
+        `UPDATE vendor_orders
+         SET status=$1, escrow_status=$2, updated_at=NOW()
+         WHERE id=$3`,
+        [status, escrow, id]
+      );
+      await updateMainOrderStatus(client, oldDoc.orderId);
+    }
     await client.query('COMMIT');
     inTransaction = false;
     await auditLog(req.user.sub, 'sale_update', 'sales', id, req);
+    if (req.user.role === 'vendor') {
+      const { buyer: _buyer, ...vendorSale } = saved.rows[0].doc;
+      return res.json(vendorSale);
+    }
     return res.json(saved.rows[0].doc);
   } catch (error) {
     if (inTransaction) await client.query('ROLLBACK');
@@ -1045,6 +1103,21 @@ async function updateSaleStatus(req, res, id, doc) {
   } finally {
     client.release();
   }
+}
+
+async function updateMainOrderStatus(client, orderId) {
+  const result = await client.query(
+    'SELECT status, escrow_status FROM vendor_orders WHERE order_id=$1',
+    [orderId]
+  );
+  await client.query(
+    'UPDATE orders SET status=$1, escrow_status=$2, updated_at=NOW() WHERE id=$3',
+    [
+      aggregateVendorStatus(result.rows.map(row => row.status)),
+      aggregateVendorEscrowStatus(result.rows.map(row => row.escrow_status)),
+      orderId,
+    ]
+  );
 }
 
 app.put('/api/collections/:collection/:id', authRequired, mutationLimiter, async (req, res) => {
@@ -1425,7 +1498,12 @@ app.get('/api/collections/:collection', async (req, res) => {
   } else {
     return res.status(403).json({ error: 'Accès non autorisé' });
   }
-  res.json(result.rows.map(row => sanitizePublicDocument(collection, row.doc) || row.doc));
+  res.json(result.rows.map(row => {
+    const doc = sanitizePublicDocument(collection, row.doc) || row.doc;
+    if (collection !== 'sales' || req.user.role !== 'vendor') return doc;
+    const { buyer: _buyer, ...vendorSale } = doc;
+    return vendorSale;
+  }));
 });
 
 const PAYMENT_METHODS = ['Orange Money', 'MTN MoMo', 'Moov Money', 'Wave', 'Carte bancaire', 'À la livraison'];
@@ -1623,7 +1701,7 @@ async function loadInventoryQuantities(client, ids) {
   return inventory;
 }
 
-app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
+app.post('/api/orders', authRequired, requireRole('buyer', 'admin'), mutationLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const order = req.body || {};
   const itemsInput = Array.isArray(order.items) ? order.items : [];
@@ -1764,6 +1842,8 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
           quantity: line.quantity,
           price: item.price,
           option: line.option || '',
+          vendor_id: vendor,
+          vendor_name: vendorName,
         });
         if (verEligible) {
           verifications.push({
@@ -1839,6 +1919,26 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
       return res.status(409).json({ error: 'Ce numéro de commande est déjà utilisé' });
     }
     for (const sale of sales) {
+      await client.query(
+        `INSERT INTO vendor_orders
+         (id,order_id,vendor_id,buyer_first_name,commune,subtotal,shipping,shipping_cost,
+          verification_fee,discount,total,commission,payout,delivery_mode,status,escrow_status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        [sale.id, oid, sale.vendor, sale.buyerFirst, sale.commune, sale.sub, sale.ship,
+         sale.shipCost, sale.verFee, sale.discount, sale.total, sale.commission, sale.payout,
+         sale.mode, sale.status, sale.escrow]
+      );
+      for (const [index, item] of sale.items.entries()) {
+        await client.query(
+          `INSERT INTO order_items
+           (id,order_id,vendor_order_id,position,product_id,product_name,quantity,
+            unit_price,item_option,category,verification)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [`${sale.id}:${index + 1}`, oid, sale.id, index + 1, item.id, item.name, item.q,
+           item.price, item.opt, item.cat, item.ver]
+        );
+      }
+
       const insertedSale = await client.query(
         `INSERT INTO collection_docs (collection,id,doc)
          VALUES ('sales',$1,$2)
@@ -1881,26 +1981,113 @@ app.post('/api/orders', authRequired, mutationLimiter, async (req, res) => {
   }
 });
 
+async function loadVendorOrderViews({ orderIds, shopIds }) {
+  const filters = [];
+  const values = [];
+  if (orderIds) {
+    if (!orderIds.length) return [];
+    values.push(orderIds);
+    filters.push(`vo.order_id=ANY($${values.length}::varchar[])`);
+  }
+  if (shopIds) {
+    if (!shopIds.length) return [];
+    values.push(shopIds);
+    filters.push(`vo.vendor_id=ANY($${values.length}::varchar[])`);
+  }
+  if (!filters.length) return [];
+
+  const result = await pool.query(
+    `SELECT vo.id, vo.order_id, vo.vendor_id, vo.buyer_first_name, vo.commune,
+            vo.subtotal, vo.shipping, vo.shipping_cost, vo.verification_fee, vo.discount,
+            vo.total, vo.commission, vo.payout, vo.delivery_mode, vo.status, vo.escrow_status,
+            o.payment_method, cd.doc AS sale_doc,
+            COALESCE((
+              SELECT jsonb_agg(jsonb_build_object(
+                'id', oi.product_id,
+                'name', oi.product_name,
+                'q', oi.quantity,
+                'price', oi.unit_price,
+                'opt', oi.item_option,
+                'cat', oi.category,
+                'ver', oi.verification
+              ) ORDER BY oi.position)
+              FROM order_items oi WHERE oi.vendor_order_id=vo.id
+            ), '[]'::jsonb) AS items,
+            COALESCE((
+              SELECT jsonb_agg(v.doc ORDER BY v.id)
+              FROM collection_docs v
+              WHERE v.collection='verifications' AND v.doc->>'saleId'=vo.id
+            ), '[]'::jsonb) AS verifications
+     FROM vendor_orders vo
+     JOIN orders o ON o.id=vo.order_id
+     LEFT JOIN collection_docs cd ON cd.collection='sales' AND cd.id=vo.id
+     WHERE ${filters.join(' AND ')}
+     ORDER BY vo.created_at DESC, vo.id`,
+    values
+  );
+  return result.rows.map(row => {
+    const { buyer: _buyer, ...sale } = row.sale_doc || {};
+    return {
+      ...sale,
+      id: row.id,
+      orderId: row.order_id,
+      vendor: row.vendor_id,
+      buyerFirst: row.buyer_first_name || sale.buyerFirst || '',
+      commune: row.commune || sale.commune || '',
+      sub: Number(row.subtotal),
+      ship: Number(row.shipping),
+      shipCost: Number(row.shipping_cost),
+      verFee: Number(row.verification_fee),
+      discount: Number(row.discount),
+      total: Number(row.total),
+      commission: Number(row.commission),
+      payout: Number(row.payout),
+      pay: sale.pay || row.payment_method,
+      mode: row.delivery_mode,
+      status: row.status,
+      escrow: row.escrow_status,
+      items: row.items,
+      data: { verifications: row.verifications },
+    };
+  });
+}
+
 app.get('/api/orders', authRequired, async (req, res) => {
   if (!pool) return res.json([]);
-  let result;
-  if (req.user.role === 'admin') {
-    result = await pool.query('SELECT * FROM orders ORDER BY created_at DESC');
-  } else if (req.user.role === 'vendor') {
+  if (req.user.role === 'vendor') {
     const shopIds = await ownedShopIds(req.user.sub);
-    result = await pool.query(`
-      SELECT DISTINCT o.* FROM orders o
-      WHERE EXISTS (
-        SELECT 1 FROM jsonb_array_elements(o.items) AS item
-        JOIN products p ON p.id = (item->>'id')
-        WHERE p.shop_id = ANY($1::text[])
-      )
-      ORDER BY o.created_at DESC
-    `, [shopIds]);
-  } else {
-    result = await pool.query('SELECT * FROM orders WHERE buyer_id=$1 ORDER BY created_at DESC', [req.user.sub]);
+    return res.json(await loadVendorOrderViews({ shopIds }));
   }
-  res.json(result.rows);
+
+  const result = req.user.role === 'admin'
+    ? await pool.query('SELECT * FROM orders ORDER BY created_at DESC')
+    : await pool.query(
+      'SELECT * FROM orders WHERE buyer_id=$1 ORDER BY created_at DESC',
+      [req.user.sub]
+    );
+  const vendorOrders = await loadVendorOrderViews({
+    orderIds: result.rows.map(order => order.id),
+  });
+  const byOrder = new Map();
+  for (const vendorOrder of vendorOrders) {
+    if (!byOrder.has(vendorOrder.orderId)) byOrder.set(vendorOrder.orderId, []);
+    byOrder.get(vendorOrder.orderId).push(vendorOrder);
+  }
+  res.json(result.rows.map(order => {
+    const childrenById = new Map(
+      (Array.isArray(order.data?.sales) ? order.data.sales : [])
+        .map(sale => [sale.id, sale])
+    );
+    for (const child of byOrder.get(order.id) || []) {
+      childrenById.set(child.id, child);
+    }
+    const children = [...childrenById.values()];
+    return {
+      ...order,
+      vendor_orders: children,
+      data: { ...(order.data || {}), sales: children },
+    };
+  }));
 });
 
 app.get('/api/carts/me', authRequired, async (req, res) => {
