@@ -2,11 +2,13 @@ import 'dotenv/config';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import rateLimit from 'express-rate-limit';
 
 const app = express();
 const { Pool } = pg;
@@ -17,26 +19,188 @@ const pool = process.env.DATABASE_URL
   ? new Pool({ connectionString: process.env.DATABASE_URL })
   : null;
 
-app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '6mb' }));
+/* -------------------- Configuration JWT obligatoire -------------------- */
+const JWT_SECRET = process.env.JWT_SECRET;
+const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || JWT_SECRET;
+const ALGORITHM = 'HS256';
+const ISSUER = 'oodo';
+const AUDIENCE = 'oodo-api';
+const ACCESS_TOKEN_EXPIRES_IN = process.env.JWT_ACCESS_EXPIRES_IN || '15m';
+const REFRESH_TOKEN_EXPIRES_IN = process.env.JWT_REFRESH_EXPIRES_IN || '7d';
+const MIN_SECRET_LENGTH = 32;
+const FORBIDDEN_SECRETS = new Set([
+  'change-this-secret-in-production',
+  'development-secret',
+  'change-me-with-a-strong-secret-min-32-chars',
+  'change-me-with-a-strong-refresh-secret-min-32-chars',
+]);
 
-function authRequired(req, res, next) {
-  const header = req.headers.authorization;
-  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Authentification requise' });
-  try {
-    req.user = jwt.verify(header.slice(7), process.env.JWT_SECRET || 'development-secret');
-    next();
-  } catch {
-    res.status(401).json({ error: 'Session invalide ou expirée' });
+function validateJwtConfig() {
+  const errors = [];
+  if (!JWT_SECRET || JWT_SECRET.trim().length === 0) {
+    errors.push('JWT_SECRET is required but is not defined');
+  } else {
+    if (FORBIDDEN_SECRETS.has(JWT_SECRET.trim())) {
+      errors.push('JWT_SECRET must not be a known default/weak value');
+    }
+    if (JWT_SECRET.trim().length < MIN_SECRET_LENGTH) {
+      errors.push(`JWT_SECRET is too weak: must be at least ${MIN_SECRET_LENGTH} characters`);
+    }
   }
+  if (process.env.NODE_ENV === 'production' && errors.length > 0) {
+    console.error('[FATAL] Invalid JWT configuration:');
+    for (const e of errors) console.error(`  - ${e}`);
+    process.exit(1);
+  }
+  return errors.length === 0;
 }
 
-function signToken(user) {
+validateJwtConfig();
+
+/* -------------------- CORS restreint -------------------- */
+const corsOrigin = process.env.CORS_ORIGIN || '*';
+app.use(cors({ origin: corsOrigin, credentials: true }));
+app.use(express.json({ limit: '6mb' }));
+
+/* -------------------- Rate limiting sur l'auth -------------------- */
+const authLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Trop de tentatives. Réessayez plus tard.' },
+});
+
+/* -------------------- Utilitaires JWT -------------------- */
+function generateJti() {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function signAccessToken(user, jti) {
   return jwt.sign(
-    { sub: user.id, role: user.role, phone: user.phone },
-    process.env.JWT_SECRET || 'development-secret',
-    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+    {
+      sub: user.id,
+      role: user.role,
+      phone: user.phone,
+      iss: ISSUER,
+      aud: AUDIENCE,
+      iat: Math.floor(Date.now() / 1000),
+      jti,
+    },
+    JWT_SECRET,
+    { expiresIn: ACCESS_TOKEN_EXPIRES_IN, algorithm: ALGORITHM }
   );
+}
+
+function signRefreshToken(user, jti) {
+  return jwt.sign(
+    {
+      sub: user.id,
+      role: user.role,
+      iss: ISSUER,
+      aud: AUDIENCE,
+      iat: Math.floor(Date.now() / 1000),
+      jti,
+      typ: 'refresh',
+    },
+    JWT_REFRESH_SECRET,
+    { expiresIn: REFRESH_TOKEN_EXPIRES_IN, algorithm: ALGORITHM }
+  );
+}
+
+function verifyAccessToken(token) {
+  return jwt.verify(token, JWT_SECRET, {
+    algorithms: [ALGORITHM],
+    issuer: ISSUER,
+    audience: AUDIENCE,
+  });
+}
+
+function verifyRefreshToken(token) {
+  return jwt.verify(token, JWT_REFRESH_SECRET, {
+    algorithms: [ALGORITHM],
+    issuer: ISSUER,
+    audience: AUDIENCE,
+  });
+}
+
+/* -------------------- Gestion de la révocation et des refresh tokens -------------------- */
+async function isTokenRevoked(jti) {
+  if (!pool) return false;
+  const result = await pool.query('SELECT 1 FROM revoked_tokens WHERE jti=$1 AND expires_at > NOW()', [jti]);
+  return result.rows.length > 0;
+}
+
+async function revokeToken(jti, userId, reason = 'logout') {
+  if (!pool) return;
+  const decoded = jwt.decode(jti);
+  const expiresAt = decoded && typeof decoded.exp === 'number' ? new Date(decoded.exp * 1000) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await pool.query(
+    `INSERT INTO revoked_tokens (jti, user_id, reason, expires_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (jti) DO UPDATE SET reason=EXCLUDED.reason, expires_at=EXCLUDED.expires_at`,
+    [jti, userId || null, reason, expiresAt]
+  );
+}
+
+async function revokeAllUserTokens(userId) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO revoked_tokens (jti, user_id, reason, expires_at)
+     SELECT DISTINCT rt.jti, $1, 'logout_all', rt.expires_at
+     FROM refresh_tokens rt
+     WHERE rt.user_id = $1 AND rt.revoked_at IS NULL
+     ON CONFLICT (jti) DO NOTHING`,
+    [userId]
+  );
+  await pool.query('UPDATE refresh_tokens SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL', [userId]);
+}
+
+async function storeRefreshToken(jti, userId, tokenHash, expiresAt) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (jti) DO UPDATE SET token_hash=EXCLUDED.token_hash, expires_at=EXCLUDED.expires_at, revoked_at=NULL`,
+    [jti, userId, tokenHash, expiresAt]
+  );
+}
+
+async function findRefreshToken(jti) {
+  if (!pool) return null;
+  const result = await pool.query(
+    'SELECT * FROM refresh_tokens WHERE jti=$1 AND revoked_at IS NULL AND expires_at > NOW()',
+    [jti]
+  );
+  return result.rows[0] || null;
+}
+
+async function revokeRefreshToken(jti) {
+  if (!pool) return;
+  await pool.query('UPDATE refresh_tokens SET revoked_at=NOW() WHERE jti=$1', [jti]);
+}
+
+async function authRequired(req, res, next) {
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Authentification requise' });
+  const token = header.slice(7);
+  let payload;
+  try {
+    payload = verifyAccessToken(token);
+  } catch {
+    return res.status(401).json({ error: 'Session invalide ou expirée' });
+  }
+  if (pool && (await isTokenRevoked(payload.jti))) {
+    return res.status(401).json({ error: 'Session révoquée. Veuillez vous reconnecter.' });
+  }
+  req.user = payload;
+  req.token = token;
+  req.tokenJti = payload.jti;
+  next();
 }
 
 async function dbReady() {
@@ -53,7 +217,7 @@ app.get('/api/health', async (_req, res) => {
   res.json({ status: 'ok', database: await dbReady() ? 'connected' : 'unconfigured' });
 });
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const { name, phone, password, role = 'buyer' } = req.body;
   if (!name?.trim() || !phone?.trim() || !password) {
@@ -77,7 +241,13 @@ app.post('/api/auth/register', async (req, res) => {
     );
     if (!result.rows[0]) return res.status(409).json({ error: 'Ce téléphone est déjà utilisé' });
     const user = result.rows[0];
-    res.status(201).json({ token: signToken(user), user });
+    const accessJti = generateJti();
+    const refreshJti = generateJti();
+    const accessToken = signAccessToken(user, accessJti);
+    const refreshToken = signRefreshToken(user, refreshJti);
+    const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await storeRefreshToken(refreshJti, user.id, hashToken(refreshToken), refreshExpiresAt);
+    res.status(201).json({ token: accessToken, refreshToken, user });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Impossible de créer le compte' });
@@ -94,7 +264,7 @@ app.get('/api/auth/me', authRequired, async (req, res) => {
   res.json(result.rows[0]);
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const { phone, password } = req.body;
   if (!phone?.trim() || !password) return res.status(400).json({ error: 'Téléphone et mot de passe requis' });
@@ -108,7 +278,63 @@ app.post('/api/auth/login', async (req, res) => {
     return res.status(401).json({ error: 'Identifiants incorrects' });
   }
   const { password_hash, ...safeUser } = user;
-  res.json({ token: signToken(safeUser), user: safeUser });
+  const accessJti = generateJti();
+  const refreshJti = generateJti();
+  const accessToken = signAccessToken(safeUser, accessJti);
+  const refreshToken = signRefreshToken(safeUser, refreshJti);
+  const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await storeRefreshToken(refreshJti, safeUser.id, hashToken(refreshToken), refreshExpiresAt);
+  res.json({ token: accessToken, refreshToken, user: safeUser });
+});
+
+app.post('/api/auth/logout', authRequired, async (req, res) => {
+  if (req.tokenJti) {
+    await revokeToken(req.tokenJti, req.user.sub, 'logout');
+  }
+  const { refreshToken } = req.body || {};
+  if (refreshToken) {
+    try {
+      const payload = verifyRefreshToken(refreshToken);
+      await revokeRefreshToken(payload.jti);
+      await revokeToken(payload.jti, req.user.sub, 'logout');
+    } catch {
+      // refresh token déjà invalide, on ignore
+    }
+  }
+  res.json({ message: 'Déconnecté avec succès' });
+});
+
+app.post('/api/auth/logout-all', authRequired, async (req, res) => {
+  await revokeAllUserTokens(req.user.sub);
+  res.json({ message: 'Toutes les sessions ont été révoquées' });
+});
+
+app.post('/api/auth/refresh', async (req, res) => {
+  const { refreshToken } = req.body || {};
+  if (!refreshToken) return res.status(400).json({ error: 'Refresh token requis' });
+  let payload;
+  try {
+    payload = verifyRefreshToken(refreshToken);
+  } catch {
+    return res.status(401).json({ error: 'Refresh token invalide ou expiré' });
+  }
+  const stored = await findRefreshToken(payload.jti);
+  if (!stored) return res.status(401).json({ error: 'Refresh token révoqué ou introuvable' });
+  if (stored.token_hash !== hashToken(refreshToken)) {
+    return res.status(401).json({ error: 'Refresh token invalide' });
+  }
+  // Rotation : révoquer l'ancien refresh token
+  await revokeRefreshToken(payload.jti);
+  await revokeToken(payload.jti, payload.sub, 'refresh_rotation');
+  // Émettre de nouveaux tokens
+  const user = { id: payload.sub, role: payload.role, phone: payload.phone };
+  const accessJti = generateJti();
+  const refreshJti = generateJti();
+  const accessToken = signAccessToken(user, accessJti);
+  const newRefreshToken = signRefreshToken(user, refreshJti);
+  const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await storeRefreshToken(refreshJti, user.id, hashToken(newRefreshToken), refreshExpiresAt);
+  res.json({ token: accessToken, refreshToken: newRefreshToken });
 });
 
 app.get('/api/products', async (req, res) => {
@@ -239,11 +465,16 @@ app.get('/api/collections/:collection', async (req, res) => {
   if (!req.headers.authorization?.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authentification requise' });
   }
+  let payload;
   try {
-    req.user = jwt.verify(req.headers.authorization.slice(7), process.env.JWT_SECRET || 'development-secret');
+    payload = verifyAccessToken(req.headers.authorization.slice(7));
   } catch {
     return res.status(401).json({ error: 'Session invalide ou expirée' });
   }
+  if (pool && (await isTokenRevoked(payload.jti))) {
+    return res.status(401).json({ error: 'Session révoquée. Veuillez vous reconnecter.' });
+  }
+  req.user = payload;
   let result;
   if (req.user.role === 'admin') {
     result = await pool.query(
