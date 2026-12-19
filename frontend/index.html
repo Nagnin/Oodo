@@ -965,7 +965,8 @@ function normProd(d){
   v:d.v||d.shop_id||d.vendor||'',
   kind:d.kind||KIND[cat]||'box',
   col:d.col||'#5B3FD1',
-  stock:Number.isFinite(+d.stock)?+d.stock:0,
+  stock:Number.isInteger(d.stock)&&d.stock>=0?d.stock:0,
+  avail:Number.isInteger(d.available_stock)&&d.available_stock>=0?d.available_stock:null,
   sold:+d.sold||0,
   isNew:!!d.isNew||!!d.is_new||false,
   img:d.img||d.image||'',
@@ -1003,7 +1004,8 @@ const myId=()=>UID||'local';
 const mySales=()=>DATA.sales.filter(s=>s.buyer===myId());
 const dead=s=>s==='cancelled'||s==='refunded';
 const sold=pid=>DATA.sales.reduce((a,s)=>a+(dead(s.status)?0:s.items.filter(i=>i.id===pid).reduce((x,i)=>x+i.q,0)),0);
-const stockOf=p=>Math.max(0,p.stock-sold(p.id));
+// Stock disponible vérifié par le serveur (physique - réservé). Sans valeur serveur, un stock inconnu vaut 0 : jamais de stock inventé.
+const stockOf=p=>p.avail!=null?p.avail:Math.max(0,p.stock-sold(p.id));
 const isCod=s=>s.pay==='À la livraison';
 const effect=s=>s.escrow==='released'?(isCod(s)?-s.commission:s.payout):0;
 const pend=s=>(s.escrow==='held'||s.escrow==='frozen')&&!isCod(s)?s.payout:0;
