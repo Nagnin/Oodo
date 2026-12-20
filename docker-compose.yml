@@ -47,6 +47,10 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-}
       PUBLIC_API_URL: ${PUBLIC_API_URL:-}
       PAYMENT_RETURN_URL: ${PAYMENT_RETURN_URL:-}
+      REFRESH_GRACE_SECONDS: ${REFRESH_GRACE_SECONDS:-10}
+      AUTH_RATE_LIMIT: ${AUTH_RATE_LIMIT:-10}
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-}
+      PG_POOL_MAX: ${PG_POOL_MAX:-20}
     depends_on:
       postgres:
         condition: service_healthy
