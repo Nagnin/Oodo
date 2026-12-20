@@ -1,0 +1,69 @@
+# Mise en production
+
+Architecture fournie : `docker-compose.yml` = PostgreSQL 16 + job `migrate` + `app` (Node) + `frontend` (nginx, SPA + proxy `/api`).
+Il faut ajouter devant un proxy HTTPS (`deploy/nginx-tls.conf`) ou utiliser celui de l'hébergeur.
+
+## 1. Variables d'environnement
+Créer un fichier `.env` à la racine (jamais commité) :
+
+```
+POSTGRES_PASSWORD=<mot de passe fort>
+JWT_SECRET=<openssl rand -hex 32>
+CORS_ORIGINS=https://example.com
+PUBLIC_API_URL=https://example.com
+PAYMENT_RETURN_URL=https://example.com
+TRUST_PROXY_HOPS=2
+```
+
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `POSTGRES_PASSWORD` | mot de passe de la base (obligatoire) | – |
+| `JWT_SECRET` | signature des jetons, ≥ 32 car. (obligatoire) | – |
+| `CORS_ORIGINS` | origines autorisées, séparées par des virgules | vide |
+| `PUBLIC_API_URL`, `PAYMENT_RETURN_URL` | URLs publiques pour les paiements | vide |
+| `TRUST_PROXY_HOPS` | nombre de proxys devant l'app (2 avec `deploy/nginx-tls.conf` + conteneur `frontend`) ; sinon l'IP vue est celle du proxy et la limitation de débit s'applique à tous ensemble | non défini |
+| `AUTH_RATE_LIMIT` | tentatives login/inscription par IP et 15 min | 10 |
+| `JWT_ACCESS_EXPIRES_IN` | durée du jeton d'accès | 15m |
+| `REFRESH_TOKEN_TTL_DAYS`, `SESSION_MAX_DAYS`, `REFRESH_GRACE_SECONDS` | durée des sessions | 7, 30, 10 |
+| `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS` | pool PostgreSQL | 20, 5000, 30000, 30000 |
+| `*_API_KEY`, `*_WEBHOOK_SECRET` | fournisseurs de paiement (voir `backend/.env.example`) | vide |
+
+Le port publié par `frontend` (`PORT`, 4173 par défaut) est ouvert sur toutes les interfaces : en production, n'exposez que 80/443 avec le pare-feu de l'hébergeur et laissez le proxy HTTPS joindre ce port en local.
+
+## 2. Premier déploiement
+```
+docker compose up -d --build     # build, migrations (service migrate), démarrage
+docker compose ps                # postgres, app et frontend doivent être « healthy »
+curl https://example.com/api/health
+```
+Les migrations (`backend/db/migrations`) s'exécutent automatiquement avant `app`, dans l'ordre, une seule fois chacune.
+
+## 3. Mise à jour
+```
+git pull && docker compose up -d --build
+```
+Sauvegardez la base avant toute mise à jour contenant une nouvelle migration.
+
+## 4. Sauvegardes (indispensable : la base contient les ventes et les soldes)
+```
+docker compose exec -T postgres pg_dump -U oodo oodo | gzip > oodo-$(date +%F).sql.gz
+```
+À planifier (cron) et à copier hors du serveur. **Testez la restauration** au moins une fois :
+```
+gunzip -c oodo-AAAA-MM-JJ.sql.gz | docker compose exec -T postgres psql -U oodo oodo
+```
+
+## 5. Surveillance
+- `GET /api/health` (utilisé par le healthcheck Docker) ; ajoutez une sonde externe.
+- Logs : `docker compose logs -f app`. Une réponse 500 contient un `errorId` : cherchez-le dans les logs.
+- Réservations expirées et sessions périmées sont purgées automatiquement par le serveur.
+- Journal d'audit : `SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50;`
+
+## 6. Liste de contrôle avant ouverture
+- [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
+- [ ] `JWT_SECRET` et `POSTGRES_PASSWORD` forts, `.env` hors dépôt
+- [ ] `TRUST_PROXY_HOPS` réglé selon votre chaîne de proxys
+- [ ] Sauvegarde automatique + restauration testée
+- [ ] Webhooks de paiement configurés avec leurs secrets
+- [ ] Paiements testés en environnement sandbox de chaque opérateur
+- [ ] Les limites de `SECURITY.md` sont comprises et acceptées

@@ -1,0 +1,32 @@
+# Sécurité
+
+## Signaler une vulnérabilité
+Ne publiez pas de faille dans une issue publique. Utilisez l'onglet **Security → Report a vulnerability**
+du dépôt GitHub, ou contactez directement le propriétaire du dépôt.
+
+## Ce que le serveur garantit
+| Sujet | Mécanisme |
+|---|---|
+| Authentification | Jeton d'accès HS256 de 15 min (`iss=oodo`, `aud=oodo-api`) lié à une session en base, relue à chaque requête ; le rôle vient de la base. |
+| Sessions | Refresh token opaque, haché (SHA-256), à usage unique ; réutilisation après rotation = session révoquée. Déconnexion et « déconnecter partout » effectives immédiatement. |
+| Mots de passe | bcrypt (coût 12), 8 caractères minimum. |
+| Limitation de débit | `/api/auth/register` et `/login` : `AUTH_RATE_LIMIT` par 15 min et par IP (10 par défaut) ; `/refresh` : 60 par 15 min. |
+| Propriété | Boutiques, produits, retraits, campagnes : contrôlés d'après les données stockées, sous verrou transactionnel. |
+| Argent | Retraits validés côté serveur (montant, solde recalculé, statut) ; ventes, ledger et livraisons non modifiables par l'API générique ; commissions calculées côté serveur. |
+| Stock | Inventaire réel + réservations (voir README) : pas de stock négatif, pas de survente, pas de stock inventé. |
+| Paiements | Webhooks signés par fournisseur (`*_WEBHOOK_SECRET`), traitement idempotent. |
+| En-têtes | `helmet` (CSP avec `unsafe-inline` car la SPA est un fichier unique), CORS limité à `CORS_ORIGINS`. |
+| Audit | Table `audit_logs` : connexions (y compris refusées), écritures sensibles, refus. Aucun secret stocké. |
+| Erreurs | Réponse 500 générique + `errorId` ; le détail reste dans les logs serveur. |
+
+## Limites connues (à connaître avant la mise en production)
+- La CSP autorise `unsafe-inline` (scripts de la SPA inline) : une faille XSS dans le frontend aurait donc plus d'impact. Sortir les scripts dans des fichiers permettrait une CSP stricte.
+- Les jetons sont conservés dans `localStorage` côté navigateur (lisibles par un script injecté).
+- Un produit créé sans boutique reste modifiable par tout vendeur (héritage de l'ancien comportement).
+- Le journal d'audit n'a pas de politique de rétention : prévoir une purge ou un archivage.
+- Pas d'authentification à deux facteurs ni de réinitialisation de mot de passe.
+- Le frontend n'a pas de tests automatisés dans un navigateur.
+
+## Secrets
+- `JWT_SECRET` : au moins 32 caractères aléatoires (`openssl rand -hex 32`), obligatoire en production, jamais commité. Le changer déconnecte tout le monde.
+- Les clés des fournisseurs de paiement et `POSTGRES_PASSWORD` vivent dans `.env` (ignoré par git) ou dans le gestionnaire de secrets de l'hébergeur.
