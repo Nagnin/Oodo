@@ -10,6 +10,10 @@ import rateLimit from 'express-rate-limit';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import {
+  ACCESS_TOKEN_TTL, createSession, loadActiveSession, purgeExpiredSessions, revokeAllSessions,
+  revokeSession, revokeSessionByRefreshToken, rotateRefreshToken,
+} from './auth/sessions.js';
 import { calculateCommission } from './domain/money.js';
 import { resolveSaleTransition } from './domain/sales.js';
 import { getPaymentProvider, providerForMethod, supportedPaymentProviders } from './payments/providers.js';
@@ -61,29 +65,71 @@ app.use(express.json({
 
 const authRateLimit = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 10,
+  limit: Number(process.env.AUTH_RATE_LIMIT) > 0 ? Number(process.env.AUTH_RATE_LIMIT) : 10,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   message: { error: 'Trop de tentatives. Réessayez dans quelques minutes.' },
 });
 
-function authRequired(req, res, next) {
+// Le renouvellement est plus fréquent qu'une connexion (toutes les 15 minutes par appareil).
+const refreshRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Trop de renouvellements de session. Réessayez dans quelques minutes.' },
+});
+
+const JWT_VERIFY_OPTIONS = { algorithms: ['HS256'], issuer: 'oodo', audience: 'oodo-api' };
+
+function bearerToken(req) {
   const header = req.headers.authorization;
-  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Authentification requise' });
+  return header?.startsWith('Bearer ') ? header.slice(7) : null;
+}
+
+// Vérifie la signature ET que la session existe encore, n'est pas révoquée, et relit le rôle en base.
+// Retourne { user } ou { error: 'missing' | 'invalid' }.
+async function authenticateRequest(req) {
+  const token = bearerToken(req);
+  if (!token) return { error: 'missing' };
+  let payload;
   try {
-    req.user = jwt.verify(header.slice(7), jwtSecret);
-    next();
+    payload = jwt.verify(token, jwtSecret, JWT_VERIFY_OPTIONS);
   } catch {
-    res.status(401).json({ error: 'Session invalide ou expirée' });
+    return { error: 'invalid' };
+  }
+  if (!pool || !payload.sid) return { error: 'invalid' };
+  const session = await loadActiveSession(pool, payload.sid);
+  if (!session || session.id !== payload.sub) return { error: 'invalid' };
+  return { user: { sub: session.id, role: session.role, phone: session.phone, sid: session.session_id } };
+}
+
+async function authRequired(req, res, next) {
+  try {
+    const { user, error } = await authenticateRequest(req);
+    if (error === 'missing') return res.status(401).json({ error: 'Authentification requise' });
+    if (!user) return res.status(401).json({ error: 'Session invalide ou expirée' });
+    req.user = user;
+    next();
+  } catch (error) {
+    next(error);
   }
 }
 
-function signToken(user) {
+function signAccessToken(user, sessionId) {
   return jwt.sign(
-    { sub: user.id, role: user.role, phone: user.phone },
+    { sub: user.id, role: user.role, phone: user.phone, sid: sessionId },
     jwtSecret,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+    { expiresIn: ACCESS_TOKEN_TTL, algorithm: 'HS256', issuer: 'oodo', audience: 'oodo-api' }
   );
+}
+
+// Ouvre une session et construit la réponse d'authentification commune à register/login/refresh.
+async function sessionResponse(req, user, existing) {
+  const session = existing || await createSession(pool, user.id, { userAgent: req.headers['user-agent'] });
+  const token = signAccessToken(user, session.sessionId);
+  const { iat, exp } = jwt.decode(token);
+  return { token, refreshToken: session.refreshToken, expiresIn: exp - iat, user };
 }
 
 async function dbReady() {
@@ -124,7 +170,7 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
     );
     if (!result.rows[0]) return res.status(409).json({ error: 'Ce téléphone est déjà utilisé' });
     const user = result.rows[0];
-    res.status(201).json({ token: signToken(user), user });
+    res.status(201).json(await sessionResponse(req, user));
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Impossible de créer le compte' });
@@ -155,7 +201,50 @@ app.post('/api/auth/login', authRateLimit, async (req, res) => {
     return res.status(401).json({ error: 'Identifiants incorrects' });
   }
   const { password_hash, ...safeUser } = user;
-  res.json({ token: signToken(safeUser), user: safeUser });
+  res.json(await sessionResponse(req, safeUser));
+});
+
+app.post('/api/auth/refresh', refreshRateLimit, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  try {
+    const result = await rotateRefreshToken(pool, req.body?.refreshToken, { userAgent: req.headers['user-agent'] });
+    if (result.status === 'concurrent') {
+      return res.status(409).json({ error: 'Renouvellement déjà en cours, réessayez', code: 'REFRESH_IN_PROGRESS' });
+    }
+    if (result.status !== 'ok') {
+      if (result.status === 'reuse') console.warn(`Refresh token réutilisé : session ${result.sessionId} révoquée`);
+      return res.status(401).json({ error: 'Session expirée, reconnectez-vous' });
+    }
+    res.json(await sessionResponse(req, result.user, { sessionId: result.sessionId, refreshToken: result.refreshToken }));
+  } catch (error) {
+    console.error('Refresh failed:', error);
+    res.status(500).json({ error: 'Impossible de renouveler la session' });
+  }
+});
+
+// Idempotent et utilisable avec un jeton d'accès expiré : la possession du refresh token ou d'un
+// jeton correctement signé suffit à fermer la session correspondante.
+app.post('/api/auth/logout', async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  try {
+    const token = bearerToken(req);
+    if (token) {
+      try {
+        const payload = jwt.verify(token, jwtSecret, { ...JWT_VERIFY_OPTIONS, ignoreExpiration: true });
+        await revokeSession(pool, payload.sid, 'logout');
+      } catch { /* jeton illisible : rien à révoquer */ }
+    }
+    await revokeSessionByRefreshToken(pool, req.body?.refreshToken, 'logout');
+    res.json({ message: 'Déconnecté' });
+  } catch (error) {
+    console.error('Logout failed:', error);
+    res.status(500).json({ error: 'Impossible de se déconnecter' });
+  }
+});
+
+app.post('/api/auth/logout-all', authRequired, async (req, res) => {
+  const revoked = await revokeAllSessions(pool, req.user.sub, 'logout_all');
+  res.json({ message: 'Toutes les sessions ont été fermées', sessions: revoked });
 });
 
 app.get('/api/products', async (req, res) => {
@@ -484,13 +573,10 @@ app.get('/api/collections/:collection', async (req, res) => {
       'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
       [collection]
     );
-    const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : null;
-    if (bearer) {
-      try {
-        if (jwt.verify(bearer, jwtSecret).role === 'admin') return res.json(result.rows.map(row => row.doc));
-      } catch {
-        return res.status(401).json({ error: 'Session invalide ou expirée' });
-      }
+    if (bearerToken(req)) {
+      const { user } = await authenticateRequest(req);
+      if (!user) return res.status(401).json({ error: 'Session invalide ou expirée' });
+      if (user.role === 'admin') return res.json(result.rows.map(row => row.doc));
     }
     return res.json(result.rows.map(({ doc }) => ({
       id: 'main',
@@ -521,13 +607,11 @@ app.get('/api/collections/:collection', async (req, res) => {
     if (collection === 'products') return res.json(await withInventoryDocs(result.rows));
     return res.json(result.rows.map(row => row.doc));
   }
-  if (!req.headers.authorization?.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentification requise' });
-  }
-  try {
-    req.user = jwt.verify(req.headers.authorization.slice(7), jwtSecret);
-  } catch {
-    return res.status(401).json({ error: 'Session invalide ou expirée' });
+  {
+    const { user, error } = await authenticateRequest(req);
+    if (error === 'missing') return res.status(401).json({ error: 'Authentification requise' });
+    if (!user) return res.status(401).json({ error: 'Session invalide ou expirée' });
+    req.user = user;
   }
   if (['sales', 'ledger', 'deliveries', 'verifications', 'campaigns'].includes(collection)) {
     if (collection === 'sales' && req.user.role === 'buyer') {
@@ -1611,5 +1695,8 @@ app.listen(port, '0.0.0.0', () => {
   if (pool) {
     runReservationExpiry();
     setInterval(runReservationExpiry, 60 * 1000).unref();
+    const purgeSessions = () => purgeExpiredSessions(pool).catch(error => console.error('Session purge failed:', error));
+    purgeSessions();
+    setInterval(purgeSessions, 6 * 60 * 60 * 1000).unref();
   }
 });

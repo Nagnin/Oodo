@@ -113,6 +113,19 @@ Gestion par les vendeurs :
 
 Limites connues : un remboursement ou un litige après expédition ne remet pas le produit en stock automatiquement (ajuster avec `delta` après contrôle du retour), et les remboursements des paiements tardifs sont inscrits au grand livre mais pas envoyés au prestataire.
 
+## Sessions et authentification
+
+- Le jeton d'accès (JWT HS256, émetteur `oodo`, audience `oodo-api`) dure **15 minutes** (`JWT_ACCESS_EXPIRES_IN`). Il ne contient que l'identité et l'identifiant de session `sid`.
+- À chaque requête, le serveur relit la session **et le rôle** en base : une déconnexion, une révocation ou un changement de rôle s'appliquent immédiatement, sans attendre l'expiration du jeton.
+- `POST /api/auth/login` et `/register` renvoient `{ token, refreshToken, expiresIn, user }`. Le refresh token est aléatoire, **à usage unique**, et seul son hachage SHA-256 est stocké.
+- `POST /api/auth/refresh` `{ refreshToken }` échange le refresh token contre une nouvelle paire (rotation atomique). La session expire après `REFRESH_TOKEN_TTL_DAYS` jours d'inactivité (7 par défaut) et au plus tard après `SESSION_MAX_DAYS` jours (30).
+- **Réutilisation d'un refresh token déjà utilisé** (au-delà de `REFRESH_GRACE_SECONDS`, 10 s) : toute la session est révoquée, car le jeton a probablement été volé. Deux requêtes simultanées avec le même jeton (deux onglets) reçoivent `409 REFRESH_IN_PROGRESS` sans révocation.
+- `POST /api/auth/logout` ferme la session (jeton d'accès et/ou `refreshToken` dans le corps ; idempotent, utilisable avec un jeton expiré). `POST /api/auth/logout-all` ferme toutes les sessions de l'utilisateur.
+- Les connexions et inscriptions sont limitées à `AUTH_RATE_LIMIT` tentatives (10 par défaut) par IP et par 15 minutes ; le renouvellement a sa propre limite.
+- Les sessions expirées sont purgées automatiquement.
+
+**Déploiement** : les jetons émis avant cette version (sans `sid`) sont refusés ; chaque utilisateur doit se reconnecter une fois.
+
 Lancer les tests ciblés :
 
 ```bash

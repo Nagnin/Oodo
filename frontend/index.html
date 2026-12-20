@@ -430,12 +430,32 @@ const fmt=n=>String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g,'\u00a0')+'\u
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const mem={};
 const store={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):(mem[k]??d)}catch(e){return mem[k]??d}},set(k,v){mem[k]=v;try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-const TOKEN_KEY='oodo.jwt';
+const TOKEN_KEY='oodo.jwt',REFRESH_KEY='oodo.refresh';
 const apiToken=()=>{try{return localStorage.getItem(TOKEN_KEY)||''}catch{return ''}};
-async function apiRequest(path,options={}){
+const refreshToken=()=>{try{return localStorage.getItem(REFRESH_KEY)||''}catch{return ''}};
+const saveTokens=(access,refresh)=>{try{if(access)localStorage.setItem(TOKEN_KEY,access);if(refresh)localStorage.setItem(REFRESH_KEY,refresh)}catch{}};
+const clearTokens=()=>{try{localStorage.removeItem(TOKEN_KEY);localStorage.removeItem(REFRESH_KEY)}catch{}};
+let refreshing=null;
+// Renouvelle le jeton d'accès. Une seule requête à la fois par onglet ; si un autre onglet a déjà
+// renouvelé la session (409), on reprend simplement les jetons qu'il a enregistrés.
+function renewSession(){
+ if(refreshing)return refreshing;
+ const used=refreshToken();
+ refreshing=(async()=>{
+  if(!used)return false;
+  const response=await fetch('/api/auth/refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({refreshToken:used})});
+  if(response.ok){const b=await response.json();saveTokens(b.token,b.refreshToken);return true}
+  if(response.status===409){await new Promise(r=>setTimeout(r,400));return refreshToken()!==used&&!!apiToken()}
+  if(refreshToken()!==used)return !!apiToken();
+  clearTokens();return false;
+ })().catch(()=>false).finally(()=>{refreshing=null});
+ return refreshing;
+}
+async function apiRequest(path,options={},retried=false){
  const headers={...(options.body?{'Content-Type':'application/json'}:{}),...(options.headers||{})};
  const token=apiToken();if(token)headers.Authorization='Bearer '+token;
  const response=await fetch('/api'+path,{...options,headers});
+ if(response.status===401&&token&&!retried&&!path.startsWith('/auth/')&&await renewSession())return apiRequest(path,options,true);
  const body=await response.json().catch(()=>({}));
  if(!response.ok)throw new Error(body.error||'Erreur de communication avec le serveur');
  return body;
@@ -873,8 +893,8 @@ R.confirmation=()=>{const o=S.orders[0];if(!o||!S.justOrdered)return R.accueil()
 R['paiement-echoue']=()=>page(empty('x','Paiement échoué','Votre paiement n\'a pas abouti. Aucun montant n\'a été débité.',`<a class="btn" href="#commande">Réessayer</a>`));
 /* ---------- auth ---------- */
 let AUTH={role:'acheteur'};
-function setUserSession(user,token){
- localStorage.setItem(TOKEN_KEY,token);
+function setUserSession(user,token,refresh){
+ saveTokens(token,refresh);
  UID=user.id;
  ADMIN=user.role==='admin';
  S.user={id:user.id,name:user.name,tel:String(user.phone||'').replace(/^\+225/,''),role:user.role==='vendor'?'vendeur':user.role==='admin'?'admin':'acheteur'};
@@ -1047,7 +1067,7 @@ async function syncApiData(){
   }
   await syncApiData();
  }catch(error){
-  localStorage.removeItem(TOKEN_KEY);S.user=null;UID=null;save();
+  clearTokens();S.user=null;UID=null;save();
   console.error('Session Oodo invalide:',error);
  }
 })();
@@ -1308,7 +1328,7 @@ if(el=g('[data-retry-payment]')){apiRequest('/orders/'+encodeURIComponent(el.dat
 if(el=g('[data-sale]')){const[a,b]=el.dataset.sale.split('|');if(b==='delp'){del('products',a);toast('Produit supprimé');return}saleAct(a,b,cur.startsWith('vendeur')?'Vendeur':'Acheteur');return}
 if(el=g('[data-pay]')){const[a,b]=el.dataset.pay.split('|');const p=DATA.payouts.find(x=>x.id===a);if(p)put('payouts',{...p,status:b}).then(()=>toast('Retrait '+b));return}
 if(el=g('[data-act]')){const a=el.dataset.act;e.preventDefault();
-if(a==='logout'){localStorage.removeItem(TOKEN_KEY);S.user=null;UID=null;ADMIN=false;save();toast('Vous êtes déconnecté');location.hash='accueil';render()}
+if(a==='logout'){const rt=refreshToken(),at=apiToken();clearTokens();if(rt||at)fetch('/api/auth/logout',{method:'POST',headers:{'Content-Type':'application/json',...(at?{Authorization:'Bearer '+at}:{})},body:JSON.stringify({refreshToken:rt}),keepalive:true}).catch(()=>{});S.user=null;UID=null;ADMIN=false;save();toast('Vous êtes déconnecté');location.hash='accueil';render()}
 if(a==='resetf'){resetF(KEY);render(1)}
 if(a==='more'){F.n+=8;refreshGrid()}
 if(a==='filt')$('#fp').classList.toggle('open');
@@ -1368,7 +1388,7 @@ if(k==='auth'){
  (async()=>{
   try{
    const result=await apiRequest('/auth/'+(register?'register':'login'),{method:'POST',body:JSON.stringify(payload)});
-   setUserSession(result.user,result.token);
+   setUserSession(result.user,result.token,result.refreshToken);
    if(register&&AUTH.role==='vendeur'){
     const shopName=d.shopName.trim();
     const shopId='shop-'+shopName.toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g,'-').slice(0,24)+'-'+crypto.randomUUID().slice(0,6);
