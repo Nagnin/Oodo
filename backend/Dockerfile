@@ -6,6 +6,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 
 COPY server.js ./
+COPY auth ./auth
 COPY domain ./domain
 COPY payments ./payments
 COPY db ./db
