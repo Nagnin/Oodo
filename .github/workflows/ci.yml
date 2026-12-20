@@ -7,6 +7,21 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: oodo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d oodo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/oodo_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -14,5 +29,24 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Tests unitaires + tests PostgreSQL (migrations, réservations, concurrence, serveur de bout en bout)
       - run: npm test
       - run: node --check backend/server.js
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build images
+        run: |
+          docker build -t oodo-backend ./backend
+          docker build -t oodo-frontend ./frontend
+      - name: Backend image starts and answers
+        run: |
+          docker run -d --name oodo-smoke -p 4173:4173 oodo-backend
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:4173/api/health && exit 0
+            sleep 1
+          done
+          docker logs oodo-smoke
+          exit 1

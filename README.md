@@ -83,11 +83,49 @@ Les paiements Orange Money, MTN MoMo, Moov Money et Wave utilisent des adaptateu
 
 Les campagnes peuvent être enregistrées et restent en attente de paiement. Leur activation automatique n'est pas reliée aux paiements d'annonces; aucune campagne n'est marquée payée par une action client.
 
+## Stock et réservations
+
+Le stock de référence est la table `inventory` (migration `003_inventory.sql`), jamais une valeur déduite :
+
+- `on_hand` : stock physique. Il ne baisse qu'à la consommation définitive (expédition de la vente) ou par un ajustement tracé.
+- `reserved` : quantités réservées par des ventes non expédiées.
+- disponible = `on_hand - reserved` (calculé, jamais stocké). Contraintes SQL : `on_hand >= 0`, `reserved >= 0`, `reserved <= on_hand`.
+- Un produit sans ligne `inventory` a un **stock inconnu** : il n'est pas vendable (aucune valeur par défaut, plus de 9 999 unités fictives). Une quantité invalide (négative, décimale, texte) est refusée avec une erreur 400.
+
+Cycle de vie d'une réservation (`backend/domain/stock.js`), toujours dans la transaction PostgreSQL de l'opération :
+
+| Événement | Effet |
+|---|---|
+| Création de commande | Réservation de chaque vente, tout ou rien. Paiement en ligne : expire après 15 minutes. Paiement à la livraison : sans expiration. |
+| Nouvelle tentative de paiement | La réservation est prolongée (ou reprise si elle a expiré et que le stock existe encore). |
+| Webhook de paiement `paid` | La réservation devient définitive. Si elle avait expiré et que le stock a été pris entre-temps, la vente est annulée, jamais surventue, et un remboursement est inscrit au grand livre. |
+| Action `ship` | Consommation définitive : `on_hand` et `reserved` baissent, une seule fois. |
+| Action `cancel` | Libération de la réservation. |
+| Expiration | Un job (toutes les minutes) libère les réservations échues et annule les ventes impayées. La lecture et la création de commande libèrent aussi les réservations échues. |
+
+Les verrous sont toujours pris dans le même ordre (ventes, puis lignes `inventory` triées par produit) pour éviter les interblocages, et chaque mouvement est écrit dans `stock_movements` (journal vérifiable).
+
+Gestion par les vendeurs :
+
+- La première quantité saisie sur une fiche produit (`PUT /api/collections/products/:id` ou `POST /api/products`) ouvre l'inventaire. Ensuite, modifier la fiche ne touche plus au stock.
+- `POST /api/products/:id/stock` : `{ "quantity": 10 }` pour déclarer un stock initial, ou `{ "delta": -2, "reason": "casse" }` pour un ajustement tracé (refusé s'il fait passer le stock sous le réservé).
+- Les produits renvoient `stock` (physique), `reserved_stock` et `available_stock` (`null` si le stock est inconnu).
+
+Limites connues : un remboursement ou un litige après expédition ne remet pas le produit en stock automatiquement (ajuster avec `delta` après contrôle du retour), et les remboursements des paiements tardifs sont inscrits au grand livre mais pas envoyés au prestataire.
+
 Lancer les tests ciblés :
 
 ```bash
 npm test
 ```
+
+Les tests PostgreSQL (migrations, réservations, concurrence, parcours complet du serveur) s'activent avec une base vide dédiée aux tests ; chaque exécution crée puis supprime son propre schéma :
+
+```bash
+TEST_DATABASE_URL=postgres://postgres:motdepasse@localhost:5432/oodo_test npm test
+```
+
+Sans `TEST_DATABASE_URL`, ils sont ignorés (et signalés comme tels).
 # Oodo
 # Oodo
 # Oodo

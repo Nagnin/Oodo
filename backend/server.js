@@ -13,6 +13,11 @@ import jwt from 'jsonwebtoken';
 import { calculateCommission } from './domain/money.js';
 import { resolveSaleTransition } from './domain/sales.js';
 import { getPaymentProvider, providerForMethod, supportedPaymentProviders } from './payments/providers.js';
+import {
+  StockError, adjustOnHand, aggregateQuantities, confirmSaleReservations, consumeSaleReservations,
+  declareInitialStock, expireStaleReservations, extendSaleReservations, lockInventory, parseStock,
+  RESERVATION_EXPIRED_BY, readInventory, releaseSaleReservations, reservationExpiry, reserveForSale,
+} from './domain/stock.js';
 
 const app = express();
 const { Pool } = pg;
@@ -169,7 +174,7 @@ app.get('/api/products', async (req, res) => {
   values.push(Math.min(Number(limit) || 40, 100));
   const sql = `SELECT * FROM products${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT $${values.length}`;
   const result = await pool.query(sql, values);
-  res.json(result.rows);
+  res.json(await withInventory(result.rows));
 });
 
 app.post('/api/products', authRequired, async (req, res) => {
@@ -177,18 +182,129 @@ app.post('/api/products', authRequired, async (req, res) => {
   if (!['vendor', 'admin'].includes(req.user.role)) return res.status(403).json({ error: 'Accès vendeur requis' });
   const { id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data } = req.body;
   if (!id || !name?.trim() || !category || price == null) return res.status(400).json({ error: 'Produit incomplet' });
-  const result = await pool.query(
-    `INSERT INTO products (id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-     ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, subtitle=EXCLUDED.subtitle,
-       category=EXCLUDED.category, price=EXCLUDED.price, old_price=EXCLUDED.old_price,
-       condition=EXCLUDED.condition, city=EXCLUDED.city, stock=EXCLUDED.stock,
-       data=EXCLUDED.data, updated_at=NOW()
-     RETURNING *`,
-    [id, shop_id || null, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', stock || 0, data || {}]
-  );
-  res.status(201).json(result.rows[0]);
+  const declaredStock = declaredStockOrNull(stock);
+  if (declaredStock === undefined) return res.status(400).json({ error: 'Le stock doit être un entier positif ou nul' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Le stock n'est plus modifié ici : la colonne products.stock est dépréciée.
+    // Une première quantité saisie ouvre l'inventaire ; ensuite seuls les ajustements tracés le modifient.
+    const result = await client.query(
+      `INSERT INTO products (id, shop_id, name, subtitle, category, price, old_price, condition, city, stock, data)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, subtitle=EXCLUDED.subtitle,
+         category=EXCLUDED.category, price=EXCLUDED.price, old_price=EXCLUDED.old_price,
+         condition=EXCLUDED.condition, city=EXCLUDED.city,
+         data=EXCLUDED.data, updated_at=NOW()
+       RETURNING *`,
+      [id, shop_id || null, name.trim(), subtitle || null, category, price, old_price || null, condition || 'Neuf', city || 'Abidjan', declaredStock ?? 0, data || {}]
+    );
+    if (declaredStock !== null) await declareInitialStock(client, id, declaredStock, { actor: req.user.sub });
+    await client.query('COMMIT');
+    const [product] = await withInventory(result.rows);
+    res.status(201).json(product);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Product save failed:', error);
+    res.status(500).json({ error: 'Impossible d’enregistrer le produit' });
+  } finally {
+    client.release();
+  }
 });
+
+// Ajustement tracé du stock physique (réception, casse, inventaire) ou première déclaration.
+app.post('/api/products/:id/stock', authRequired, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (!['vendor', 'admin'].includes(req.user.role)) return res.status(403).json({ error: 'Accès vendeur requis' });
+  const productId = String(req.params.id);
+  const reason = cleanText(req.body?.reason, 200);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (req.user.role !== 'admin') {
+      const shopId = await productShopId(client, productId);
+      const shops = await ownedShopIds(req.user.sub);
+      if (!shopId || !shops.includes(shopId)) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ error: 'Ce produit ne concerne pas votre boutique' });
+      }
+    }
+    if (req.body?.quantity !== undefined) {
+      const quantity = parseStock(req.body.quantity);
+      if (quantity === null) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Le stock doit être un entier positif ou nul' });
+      }
+      const created = await declareInitialStock(client, productId, quantity, { actor: req.user.sub, reason: reason || 'Stock initial' });
+      if (!created) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Le stock existe déjà : utilisez un ajustement (delta)' });
+      }
+    } else {
+      const delta = Number(req.body?.delta);
+      if (!Number.isInteger(delta) || delta === 0 || !reason) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Un ajustement (delta entier non nul) et un motif sont requis' });
+      }
+      await adjustOnHand(client, productId, delta, { actor: req.user.sub, reason });
+    }
+    await client.query('COMMIT');
+    const inventory = (await readInventory(pool, [productId])).get(productId);
+    res.json({ id: productId, stock: inventory.onHand, reserved_stock: inventory.reserved, available_stock: inventory.available });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (error instanceof StockError) {
+      const status = error.code === 'UNKNOWN_STOCK' ? 404 : 409;
+      return res.status(status).json({ error: error.message, code: error.code });
+    }
+    console.error('Stock adjustment failed:', error);
+    res.status(500).json({ error: 'Impossible de modifier le stock' });
+  } finally {
+    client.release();
+  }
+});
+
+// undefined = valeur invalide ; null = stock non renseigné ; entier = stock saisi.
+function declaredStockOrNull(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = parseStock(value);
+  return parsed === null ? undefined : parsed;
+}
+
+// Ajoute le stock vérifiable (physique, réservé, disponible) ; null = stock non renseigné.
+async function withInventory(rows) {
+  const inventory = await readInventory(pool, rows.map(row => row.id));
+  return rows.map(row => {
+    const stock = inventory.get(row.id);
+    return {
+      ...row,
+      stock: stock ? stock.onHand : null,
+      reserved_stock: stock ? stock.reserved : null,
+      available_stock: stock ? stock.available : null,
+    };
+  });
+}
+
+async function withInventoryDocs(rows) {
+  const inventory = await readInventory(pool, rows.map(row => row.doc?.id).filter(Boolean));
+  return rows.map(({ doc }) => {
+    const stock = inventory.get(doc?.id);
+    return {
+      ...doc,
+      stock: stock ? stock.onHand : null,
+      reserved_stock: stock ? stock.reserved : null,
+      available_stock: stock ? stock.available : null,
+    };
+  });
+}
+
+async function productShopId(client, productId) {
+  const typed = await client.query('SELECT shop_id FROM products WHERE id=$1', [productId]);
+  if (typed.rows[0]) return typed.rows[0].shop_id;
+  const doc = await client.query(`SELECT doc FROM collection_docs WHERE collection='products' AND id=$1`, [productId]);
+  const d = doc.rows[0]?.doc;
+  return d ? (d.v || d.shop_id || d.vendor || null) : null;
+}
 
 async function ownedShopIds(userId) {
   const result = await pool.query(
@@ -324,6 +440,32 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
     );
     return res.status(201).json(typedDoc('campaigns', result.rows[0]));
   }
+  if (collection === 'products') {
+    // Le stock du document n'est qu'une déclaration initiale : le stock de référence est `inventory`.
+    const declaredStock = declaredStockOrNull(doc.stock);
+    if (declaredStock === undefined) return res.status(400).json({ error: 'Le stock doit être un entier positif ou nul' });
+    const { stock: _ignored, reserved_stock: _r, available_stock: _a, ...productDoc } = doc;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO collection_docs (collection, id, doc)
+         VALUES ('products',$1,$2)
+         ON CONFLICT (collection,id) DO UPDATE SET doc=EXCLUDED.doc, updated_at=NOW()`,
+        [id, JSON.stringify(productDoc)]
+      );
+      if (declaredStock !== null) await declareInitialStock(client, id, declaredStock, { actor: req.user.sub });
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error('Product document save failed:', error);
+      return res.status(500).json({ error: 'Impossible d’enregistrer le produit' });
+    } finally {
+      client.release();
+    }
+    const [saved] = await withInventoryDocs([{ doc: productDoc }]);
+    return res.json(saved);
+  }
   const result = await pool.query(
     `INSERT INTO collection_docs (collection, id, doc)
      VALUES ($1,$2,$3)
@@ -376,6 +518,7 @@ app.get('/api/collections/:collection', async (req, res) => {
       'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
       [collection]
     );
+    if (collection === 'products') return res.json(await withInventoryDocs(result.rows));
     return res.json(result.rows.map(row => row.doc));
   }
   if (!req.headers.authorization?.startsWith('Bearer ')) {
@@ -464,6 +607,21 @@ const CFG0 = {commissionRate:.10,verifRate:.10,relais:{fee:1000,cost:800},
   tariffs:{abidjan:{small:[1500,1100],medium:[2500,1900],large:[4500,3500]},interieur:{small:[3500,2800],medium:[5500,4500],large:[9000,7500]}},
   partners:[{id:'express-ci',n:'Express CI Livraison',active:true,zones:['abidjan','interieur'],factor:1},{id:'abj-moto',n:'Abidjan Moto Express',active:true,zones:['abidjan'],factor:.9}]};
 
+function stockErrorResponse(res, error, name) {
+  const label = name || 'ce produit';
+  if (error.code === 'INSUFFICIENT_STOCK') return res.status(409).json({ error: `Stock insuffisant pour ${label}.`, code: error.code });
+  if (error.code === 'UNKNOWN_STOCK') return res.status(409).json({ error: `Le stock de ${label} n’est pas renseigné ou vérifiable.`, code: error.code });
+  return res.status(409).json({ error: error.message, code: error.code });
+}
+
+async function productNames(productId) {
+  if (!productId || !pool) return null;
+  const typed = await pool.query('SELECT name FROM products WHERE id=$1', [productId]);
+  if (typed.rows[0]) return typed.rows[0].name;
+  const doc = await pool.query(`SELECT doc FROM collection_docs WHERE collection='products' AND id=$1`, [productId]);
+  return doc.rows[0]?.doc?.name || doc.rows[0]?.doc?.n || null;
+}
+
 const money = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 const cleanText = (value, max = 120) => String(value || '').trim().slice(0, max);
 const isDeadSale = (status) => status === 'cancelled' || status === 'refunded';
@@ -530,7 +688,7 @@ function canVerifyProduct(product) {
 async function loadProductsForOrder(client, ids) {
   const map = new Map();
   const result = await client.query(
-    `SELECT p.id, p.shop_id, p.name, p.subtitle, p.category, p.price, p.condition, p.city, p.stock, p.data,
+    `SELECT p.id, p.shop_id, p.name, p.subtitle, p.category, p.price, p.condition, p.city, p.data,
             s.name AS shop_name
      FROM products p
      LEFT JOIN shops s ON s.id = p.shop_id
@@ -567,31 +725,12 @@ async function loadProductsForOrder(client, ids) {
         price: Number(d.price),
         condition: d.cond || d.condition || 'Neuf',
         city: d.city || 'Abidjan',
-        stock: Number.isFinite(Number(d.stock)) ? Number(d.stock) : 9999,
         data: d,
         shop_name: shopName || shopId || 'Boutique',
       });
     }
   }
   return map;
-}
-
-async function loadSoldQuantities(client, ids) {
-  const result = await client.query(
-    `SELECT item->>'id' AS product_id,
-            COALESCE(SUM(CASE WHEN (item->>'q') ~ '^[0-9]+$' THEN (item->>'q')::int ELSE 0 END), 0) AS sold
-     FROM sales s,
-          LATERAL jsonb_array_elements(
-            CASE WHEN jsonb_typeof(s.items) = 'array' THEN s.items ELSE '[]'::jsonb END
-          ) AS item
-     WHERE s.status NOT IN ('cancelled', 'refunded')
-       AND item->>'id' = ANY($1::text[])
-     GROUP BY item->>'id'`,
-    [ids]
-  );
-  const sold = new Map();
-  for (const row of result.rows) sold.set(row.product_id, Number(row.sold || 0));
-  return sold;
 }
 
 app.post('/api/orders', authRequired, async (req, res) => {
@@ -640,27 +779,25 @@ app.post('/api/orders', authRequired, async (req, res) => {
       requested.push({ key, id, quantity, option, ver });
     }
   }
+  try {
+    aggregateQuantities(requested);
+  } catch (error) {
+    if (error instanceof RangeError) return res.status(400).json({ error: 'Quantité totale invalide' });
+    throw error;
+  }
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    const ids = [...new Set(requested.map(line => line.id))];
+    const ids = [...new Set(requested.map(line => line.id))].sort();
+    // Verrou unique et ordonné sur tout l'inventaire de la commande : pas d'interblocage entre commandes.
+    await lockInventory(client, ids);
     const products = await loadProductsForOrder(client, ids);
     const missing = ids.filter(id => !products.has(id));
     if (missing.length) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Certains produits sont introuvables ou indisponibles.' });
-    }
-
-    const sold = await loadSoldQuantities(client, ids);
-    for (const line of requested) {
-      const product = products.get(line.id);
-      const available = Math.max(0, Number(product.stock || 0) - Number(sold.get(line.id) || 0));
-      if (line.quantity > available) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({ error: `Stock insuffisant pour ${product.name}.` });
-      }
     }
 
     const cfg = await loadConfig(client);
@@ -800,6 +937,11 @@ app.post('/api/orders', authRequired, async (req, res) => {
          sale.status, sale.escrow, JSON.stringify(sale.hist), sale.createdAt]
       );
     }
+    const reservationExpiresAt = cashOnDelivery ? null : reservationExpiry();
+    for (const sale of sales) {
+      const quantities = aggregateQuantities(sale.items.map(item => ({ id: item.id, quantity: item.q })));
+      await reserveForSale(client, sale.id, quantities, { expiresAt: reservationExpiresAt, actor: req.user.sub });
+    }
     for (const ver of verifications) {
       await client.query(
         `INSERT INTO verifications
@@ -813,7 +955,8 @@ app.post('/api/orders', authRequired, async (req, res) => {
     await client.query('COMMIT');
     res.status(201).json(result.rows[0]);
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
+    if (error instanceof StockError) return stockErrorResponse(res, error, await productNames(error.details?.productId));
     console.error(error);
     res.status(500).json({ error: 'Impossible d’enregistrer la commande' });
   } finally {
@@ -847,6 +990,12 @@ app.post('/api/orders/:id/payments', authRequired, async (req, res) => {
     if (order.status !== 'pending') {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Cette commande n’attend plus de paiement' });
+    }
+    const unpaidSales = await client.query(
+      `SELECT id FROM sales WHERE order_id=$1 AND status='pending' ORDER BY id FOR UPDATE`, [order.id]
+    );
+    for (const row of unpaidSales.rows) {
+      await extendSaleReservations(client, row.id, { expiresAt: reservationExpiry(), actor: req.user.sub });
     }
     const pending = await client.query(
       `SELECT * FROM payment_attempts WHERE order_id=$1 AND status='pending'
@@ -896,6 +1045,7 @@ app.post('/api/orders/:id/payments', authRequired, async (req, res) => {
     res.status(201).json({ provider: providerId, reference: providerResult.reference, checkoutUrl: providerResult.checkoutUrl });
   } catch (error) {
     if (transactionOpen) await client.query('ROLLBACK').catch(() => {});
+    if (error instanceof StockError) return stockErrorResponse(res, error, await productNames(error.details?.productId));
     if (attempt) {
       await pool.query(`UPDATE payment_attempts SET status='failed',updated_at=NOW() WHERE id=$1`, [attempt.id]).catch(() => {});
     }
@@ -955,7 +1105,9 @@ app.post('/api/payments/:provider/webhook', async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'État de paiement non pris en charge' });
     }
-    if (attempt.status !== 'pending' || attempt.order_status !== 'pending') {
+    // Un paiement tardif sur une commande annulée par expiration de réservation peut la rétablir.
+    const lateRevival = status === 'paid' && attempt.order_status === 'cancelled';
+    if (attempt.status !== 'pending' || (attempt.order_status !== 'pending' && !lateRevival)) {
       await client.query('COMMIT');
       return res.json({ received: true, unchanged: true });
     }
@@ -965,19 +1117,37 @@ app.post('/api/payments/:provider/webhook', async (req, res) => {
       return res.json({ received: true });
     }
 
+    const candidates = await client.query(
+      `SELECT * FROM sales
+       WHERE order_id=$1 AND (status='pending' OR (status='cancelled' AND history->-1->>'by'=$2))
+       ORDER BY id FOR UPDATE`,
+      [attempt.order_id, RESERVATION_EXPIRED_BY]
+    );
+    if (!candidates.rowCount) {
+      await client.query('COMMIT');
+      return res.json({ received: true, unchanged: true });
+    }
     await client.query(`UPDATE payment_attempts SET status='paid',updated_at=NOW() WHERE id=$1`, [attempt.id]);
-    await client.query(
-      `UPDATE orders SET status='paid',escrow_status='held',updated_at=NOW() WHERE id=$1`,
-      [attempt.order_id]
-    );
-    const paidSales = await client.query(
-      `UPDATE sales SET status='paid',escrow_status='held',
-       history=history || jsonb_build_array(jsonb_build_object('s','paid','e','held','t',(extract(epoch FROM NOW())*1000)::bigint,'by','Paiement confirmé')),
-       updated_at=NOW()
-       WHERE order_id=$1 AND status='pending' RETURNING *`,
-      [attempt.order_id]
-    );
-    for (const sale of paidSales.rows) {
+    const confirmed = [];
+    const conflicts = [];
+    for (const sale of candidates.rows) {
+      await client.query('SAVEPOINT sale_stock');
+      try {
+        await confirmSaleReservations(client, sale.id, { actor: `payment:${providerId}` });
+        await client.query('RELEASE SAVEPOINT sale_stock');
+        confirmed.push(sale);
+      } catch (error) {
+        if (!(error instanceof StockError)) throw error;
+        await client.query('ROLLBACK TO SAVEPOINT sale_stock');
+        conflicts.push(sale);
+      }
+    }
+    const stamp = Date.now();
+    for (const sale of confirmed) {
+      await client.query(
+        `UPDATE sales SET status='paid',escrow_status='held',history=$2,updated_at=NOW() WHERE id=$1`,
+        [sale.id, JSON.stringify([...(sale.history || []), { s: 'paid', e: 'held', t: stamp, by: 'Paiement confirmé' }])]
+      );
       await client.query(
         `INSERT INTO ledger_entries (id,sale_id,order_id,vendor_id,category,entry_type,action_key,amount,status,metadata)
          VALUES ($1,$2,$3,$4,$5,'payment',$6,$7,'booked',$8)`,
@@ -985,6 +1155,29 @@ app.post('/api/payments/:provider/webhook', async (req, res) => {
          `payment:${attempt.id}`, sale.total, JSON.stringify({ provider: providerId, reference })]
       );
     }
+    // Stock repris par une autre commande avant le paiement : pas de survente, remboursement à effectuer.
+    for (const sale of conflicts) {
+      await client.query(
+        `UPDATE sales SET status='cancelled',escrow_status='refunded',history=$2,updated_at=NOW() WHERE id=$1`,
+        [sale.id, JSON.stringify([...(sale.history || []),
+          { s: 'cancelled', e: 'refunded', t: stamp, by: 'Stock indisponible après paiement' }])]
+      );
+      await client.query(
+        `INSERT INTO ledger_entries (id,sale_id,order_id,vendor_id,category,entry_type,action_key,amount,status,metadata)
+         VALUES ($1,$2,$3,$4,$5,'payment',$6,$7,'booked',$8)`,
+        [`payment-${attempt.id}-${sale.id}`, sale.id, sale.order_id, sale.vendor_id, sale.category,
+         `payment:${attempt.id}`, sale.total, JSON.stringify({ provider: providerId, reference })]
+      );
+      await insertLedger(client, sale, {
+        id: `refund-stock-${sale.id}`, action: 'stock-conflict', type: 'refund', amount: Number(sale.total),
+        metadata: { reason: 'stock_unavailable_after_payment', provider: providerId, reference },
+      });
+      console.warn(`Remboursement requis : stock indisponible après paiement (vente ${sale.id}, ${providerId}/${reference})`);
+    }
+    await client.query(
+      `UPDATE orders SET status=$2,escrow_status=$3,updated_at=NOW() WHERE id=$1`,
+      [attempt.order_id, confirmed.length ? 'paid' : 'cancelled', confirmed.length ? 'held' : 'refunded']
+    );
     await client.query('COMMIT');
     res.json({ received: true, status: 'paid' });
   } catch (error) {
@@ -1050,6 +1243,9 @@ app.post('/api/sales/:id/actions', authRequired, async (req, res) => {
         return res.status(409).json({ error: 'Aucune vérification échouée à accepter' });
       }
     }
+
+    if (action === 'ship') await consumeSaleReservations(client, sale.id, { actor: req.user.sub });
+    if (action === 'cancel') await releaseSaleReservations(client, sale.id, { actor: req.user.sub, reason: 'Vente annulée' });
 
     const now = Date.now();
     const actor = action === 'confirm' ? 'Acheteur' : action === 'refund' || action === 'release' ? 'Oodo' : req.user.role === 'vendor' ? 'Vendeur' : 'Acheteur';
@@ -1156,7 +1352,8 @@ app.post('/api/sales/:id/actions', authRequired, async (req, res) => {
     await client.query('COMMIT');
     res.json(saleToDoc(currentSale));
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
+    if (error instanceof StockError) return res.status(409).json({ error: 'La réservation de stock de cette vente n’est plus active', code: error.code });
     console.error('Sale action failed:', error);
     res.status(500).json({ error: 'Impossible de mettre à jour la vente' });
   } finally {
@@ -1400,6 +1597,19 @@ app.use((error, _req, res, next) => {
     .json({ error: 'Erreur interne du serveur' });
 });
 
+async function runReservationExpiry() {
+  try {
+    const cancelled = await expireStaleReservations(pool);
+    if (cancelled.length) console.log(`Réservations expirées : ${cancelled.length} vente(s) impayée(s) annulée(s)`);
+  } catch (error) {
+    console.error('Reservation expiry failed:', error);
+  }
+}
+
 app.listen(port, '0.0.0.0', () => {
   console.log(`Oodo backend listening on http://0.0.0.0:${port}`);
+  if (pool) {
+    runReservationExpiry();
+    setInterval(runReservationExpiry, 60 * 1000).unref();
+  }
 });
