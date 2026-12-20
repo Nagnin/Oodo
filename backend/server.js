@@ -14,6 +14,7 @@ import {
   ACCESS_TOKEN_TTL, createSession, loadActiveSession, purgeExpiredSessions, revokeAllSessions,
   revokeSession, revokeSessionByRefreshToken, rotateRefreshToken,
 } from './auth/sessions.js';
+import { auditLog } from './auth/audit.js';
 import { calculateCommission } from './domain/money.js';
 import { resolveSaleTransition } from './domain/sales.js';
 import { getPaymentProvider, providerForMethod, supportedPaymentProviders } from './payments/providers.js';
@@ -33,8 +34,17 @@ if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || process
 }
 const jwtSecret = process.env.JWT_SECRET || randomBytes(32).toString('hex');
 const pool = process.env.DATABASE_URL || process.env.PGHOST
-  ? new Pool(process.env.DATABASE_URL ? { connectionString: process.env.DATABASE_URL } : undefined)
+  ? new Pool({
+    ...(process.env.DATABASE_URL ? { connectionString: process.env.DATABASE_URL } : {}),
+    max: Number(process.env.PG_POOL_MAX || 20),
+    connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000),
+    idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
+    statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 30000),
+  })
   : null;
+// Derrière un reverse proxy (nginx), indiquer le NOMBRE de proxys de confiance (jamais `true`,
+// qui permettrait à n'importe quel client de falsifier son IP via X-Forwarded-For).
+if (process.env.TRUST_PROXY_HOPS) app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS));
 
 const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean);
 app.use(helmet({
@@ -170,6 +180,7 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
     );
     if (!result.rows[0]) return res.status(409).json({ error: 'Ce téléphone est déjà utilisé' });
     const user = result.rows[0];
+    await auditLog(pool, req, { action: 'auth.register', resource: 'user', resourceId: user.id, userId: user.id, details: { role } });
     res.status(201).json(await sessionResponse(req, user));
   } catch (error) {
     console.error(error);
@@ -198,9 +209,11 @@ app.post('/api/auth/login', authRateLimit, async (req, res) => {
   );
   const user = result.rows[0];
   if (!user || !user.password_hash || !(await bcrypt.compare(password, user.password_hash))) {
+    await auditLog(pool, req, { action: 'auth.login', resource: 'user', resourceId: user?.id, userId: user?.id ?? null, outcome: 'denied' });
     return res.status(401).json({ error: 'Identifiants incorrects' });
   }
   const { password_hash, ...safeUser } = user;
+  await auditLog(pool, req, { action: 'auth.login', resource: 'user', resourceId: user.id, userId: user.id });
   res.json(await sessionResponse(req, safeUser));
 });
 
@@ -232,6 +245,7 @@ app.post('/api/auth/logout', async (req, res) => {
       try {
         const payload = jwt.verify(token, jwtSecret, { ...JWT_VERIFY_OPTIONS, ignoreExpiration: true });
         await revokeSession(pool, payload.sid, 'logout');
+        await auditLog(pool, req, { action: 'auth.logout', resource: 'session', resourceId: payload.sid, userId: payload.sub });
       } catch { /* jeton illisible : rien à révoquer */ }
     }
     await revokeSessionByRefreshToken(pool, req.body?.refreshToken, 'logout');
@@ -244,6 +258,7 @@ app.post('/api/auth/logout', async (req, res) => {
 
 app.post('/api/auth/logout-all', authRequired, async (req, res) => {
   const revoked = await revokeAllSessions(pool, req.user.sub, 'logout_all');
+  await auditLog(pool, req, { action: 'auth.logout_all', resource: 'user', resourceId: req.user.sub, details: { sessions: revoked } });
   res.json({ message: 'Toutes les sessions ont été fermées', sessions: revoked });
 });
 
@@ -276,6 +291,16 @@ app.post('/api/products', authRequired, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`products:${id}`]);
+    if (req.user.role !== 'admin') {
+      const shops = await ownedShopIds(req.user.sub, client);
+      const current = await productShopId(client, id);
+      if ((shop_id && !shops.includes(shop_id)) || (current && !shops.includes(current))) {
+        await client.query('ROLLBACK');
+        await auditLog(pool, req, { action: 'product.write', resource: 'products', resourceId: id, outcome: 'denied' });
+        return res.status(403).json({ error: 'Cette ressource ne concerne pas votre boutique' });
+      }
+    }
     // Le stock n'est plus modifié ici : la colonne products.stock est dépréciée.
     // Une première quantité saisie ouvre l'inventaire ; ensuite seuls les ajustements tracés le modifient.
     const result = await client.query(
@@ -290,6 +315,7 @@ app.post('/api/products', authRequired, async (req, res) => {
     );
     if (declaredStock !== null) await declareInitialStock(client, id, declaredStock, { actor: req.user.sub });
     await client.query('COMMIT');
+    await auditLog(pool, req, { action: 'product.write', resource: 'products', resourceId: id, details: { shop: shop_id } });
     const [product] = await withInventory(result.rows);
     res.status(201).json(product);
   } catch (error) {
@@ -395,13 +421,20 @@ async function productShopId(client, productId) {
   return d ? (d.v || d.shop_id || d.vendor || null) : null;
 }
 
-async function ownedShopIds(userId) {
-  const result = await pool.query(
-    `SELECT id FROM collection_docs
-     WHERE collection='shops' AND doc->>'owner'=$1`,
+async function ownedShopIds(userId, db = pool) {
+  const result = await db.query(
+    `SELECT id FROM collection_docs WHERE collection='shops' AND doc->>'owner'=$1
+     UNION SELECT id FROM shops WHERE owner_id::text=$1`,
     [userId]
   );
   return result.rows.map(row => row.id);
+}
+
+// Journalise une erreur avec un identifiant à communiquer à l'utilisateur, sans exposer les détails.
+function logError(context, error) {
+  const errorId = randomUUID().slice(0, 8);
+  console.error(`[${errorId}] ${context}:`, error);
+  return errorId;
 }
 
 const epochMillis = (date) => new Date(date).getTime();
@@ -455,6 +488,100 @@ const typedDoc = (collection, row) => {
   };
 };
 
+const PAYOUT_MIN = 5000;
+const PAYOUT_STATUSES = ['demandé', 'payé', 'refusé'];
+
+// Solde reversable d'une boutique, recalculé côté serveur : ventes dont les fonds sont libérés
+// (commission déduite pour les paiements à la livraison) moins les demandes de retrait non refusées.
+async function vendorAvailableBalance(db, shopId) {
+  const sales = await db.query(
+    `SELECT COALESCE(SUM(CASE WHEN payment_method='À la livraison' THEN -commission_amount ELSE payout_amount END),0) AS total
+     FROM sales WHERE vendor_id=$1 AND escrow_status='released'`,
+    [shopId]
+  );
+  const payouts = await db.query(
+    `SELECT COALESCE(SUM((doc->>'amount')::numeric),0) AS total FROM collection_docs
+     WHERE collection='payouts' AND doc->>'vendor'=$1 AND COALESCE(doc->>'status','') <> 'refusé'
+       AND doc->>'amount' ~ '^[0-9]+(\.[0-9]+)?$'`,
+    [shopId]
+  );
+  return Number(sales.rows[0].total) - Number(payouts.rows[0].total);
+}
+
+// Écrit une boutique, un produit ou un retrait après contrôle de propriété sur les données STOCKÉES
+// (jamais sur ce que le client déclare), sous verrou transactionnel par document.
+async function saveOwnedDoc(req, collection, id, doc) {
+  const isAdmin = req.user.role === 'admin';
+  const action = { shops: 'shop.write', products: 'product.write', payouts: isAdmin ? 'payout.review' : 'payout.request' }[collection];
+  const client = await pool.connect();
+  const fail = async (status, error) => {
+    await client.query('ROLLBACK').catch(() => {});
+    return { status, body: { error }, action, outcome: 'denied' };
+  };
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${collection}:${id}`]);
+    const stored = (await client.query('SELECT doc FROM collection_docs WHERE collection=$1 AND id=$2', [collection, id])).rows[0]?.doc;
+    const owned = isAdmin ? null : await ownedShopIds(req.user.sub, client);
+    let toSave = doc;
+    let afterSave = null;
+
+    if (collection === 'shops') {
+      if (!isAdmin && ((stored && stored.owner !== req.user.sub) || doc.owner !== req.user.sub)) {
+        return await fail(403, 'Cette boutique ne vous appartient pas');
+      }
+      toSave = { ...doc, owner: stored ? stored.owner : doc.owner };
+    } else if (collection === 'products') {
+      if (!isAdmin) {
+        const current = await productShopId(client, id);
+        const target = doc.v || doc.shop_id || doc.vendor;
+        if (!owned.includes(target) || (current && !owned.includes(current))) {
+          return await fail(403, 'Cette ressource ne concerne pas votre boutique');
+        }
+      }
+      // Le stock du document n'est qu'une déclaration initiale : le stock de référence est `inventory`.
+      const declaredStock = declaredStockOrNull(doc.stock);
+      if (declaredStock === undefined) return await fail(400, 'Le stock doit être un entier positif ou nul');
+      const { stock: _s, reserved_stock: _r, available_stock: _a, ...productDoc } = doc;
+      toSave = productDoc;
+      if (declaredStock !== null) afterSave = () => declareInitialStock(client, id, declaredStock, { actor: req.user.sub });
+    } else if (isAdmin) { // payouts, administrateur : seul le statut change
+      if (!stored) return await fail(404, 'Demande de retrait introuvable');
+      if (!PAYOUT_STATUSES.includes(doc.status)) return await fail(400, 'Statut de retrait invalide');
+      if (Number(doc.amount) !== Number(stored.amount) || doc.vendor !== stored.vendor) {
+        return await fail(400, 'Le montant et la boutique d’un retrait ne sont pas modifiables');
+      }
+      toSave = { ...stored, status: doc.status };
+    } else { // payouts, vendeur : création uniquement
+      if (!owned.includes(doc.vendor)) return await fail(403, 'Cette ressource ne concerne pas votre boutique');
+      if (stored) return await fail(403, 'Une demande de retrait ne peut être modifiée que par l’administration');
+      if (typeof doc.amount !== 'number' || !Number.isInteger(doc.amount) || doc.amount < PAYOUT_MIN) {
+        return await fail(400, `Montant invalide : minimum ${PAYOUT_MIN} FCFA, nombre entier`);
+      }
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`payout-balance:${doc.vendor}`]);
+      const balance = await vendorAvailableBalance(client, doc.vendor);
+      if (doc.amount > balance) return await fail(400, `Montant supérieur au solde disponible (${Math.max(0, balance)} FCFA)`);
+      toSave = { id, vendor: doc.vendor, amount: doc.amount, op: cleanText(doc.op, 40), status: 'demandé', createdAt: Date.now() };
+    }
+
+    await client.query(
+      `INSERT INTO collection_docs (collection, id, doc) VALUES ($1,$2,$3)
+       ON CONFLICT (collection,id) DO UPDATE SET doc=EXCLUDED.doc, updated_at=NOW()`,
+      [collection, id, JSON.stringify(toSave)]
+    );
+    if (afterSave) await afterSave();
+    await client.query('COMMIT');
+    const body = collection === 'products' ? (await withInventoryDocs([{ doc: toSave }]))[0] : toSave;
+    return { status: 200, body, action, outcome: 'ok', details: { amount: toSave.amount, status: toSave.status } };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    const errorId = logError('saveOwnedDoc', error);
+    return { status: 500, body: { error: 'Impossible d’enregistrer le document', errorId }, action, outcome: 'error' };
+  } finally {
+    client.release();
+  }
+}
+
 app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const collection = String(req.params.collection).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -474,31 +601,41 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
   if (!roles[req.user.role]?.includes(collection)) {
     return res.status(403).json({ error: 'Action non autorisée' });
   }
-  const existing = await pool.query(
-    'SELECT doc FROM collection_docs WHERE collection=$1 AND id=$2',
-    [collection, id]
-  );
-  const oldDoc = existing.rows[0]?.doc;
-  if (collection === 'shops' && doc.owner !== req.user.sub) {
-    return res.status(403).json({ error: 'Cette boutique ne vous appartient pas' });
+  if (['shops', 'products', 'payouts'].includes(collection)) {
+    // Contrôle de propriété, lecture de l'existant et écriture dans une même transaction verrouillée.
+    const outcome = await saveOwnedDoc(req, collection, id, doc);
+    await auditLog(pool, req, {
+      action: outcome.action, resource: collection, resourceId: id, outcome: outcome.outcome,
+      details: outcome.outcome === 'ok' ? outcome.details : { reason: outcome.body?.error },
+    });
+    return res.status(outcome.status).json(outcome.body);
   }
-  if (['products', 'payouts', 'campaigns', 'adstats'].includes(collection) && req.user.role !== 'admin') {
+  if (['campaigns', 'adstats'].includes(collection) && req.user.role !== 'admin') {
     const shopIds = await ownedShopIds(req.user.sub);
-    if (!shopIds.includes(doc.vendor || doc.v)) {
+    const oldDoc = collection === 'adstats'
+      ? (await pool.query('SELECT doc FROM collection_docs WHERE collection=$1 AND id=$2', [collection, id])).rows[0]?.doc
+      : null;
+    if (!shopIds.includes(doc.vendor || doc.v) || (oldDoc && !shopIds.includes(oldDoc.vendor || oldDoc.v))) {
       return res.status(403).json({ error: 'Cette ressource ne concerne pas votre boutique' });
     }
   }
   if (collection === 'reviews' && doc.buyer !== req.user.sub) {
     return res.status(403).json({ error: 'Avis non autorisé' });
   }
-  if (collection === 'reviews' && oldDoc && oldDoc.buyer !== req.user.sub && req.user.role !== 'admin') {
-    return res.status(403).json({ error: 'Cet avis ne vous appartient pas' });
+  if (collection === 'reviews') {
+    const stored = (await pool.query('SELECT doc FROM collection_docs WHERE collection=$1 AND id=$2', [collection, id])).rows[0]?.doc;
+    if (stored && stored.buyer !== req.user.sub && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Cet avis ne vous appartient pas' });
+    }
   }
   if (collection === 'verifications') return res.status(405).json({ error: 'Les vérifications sont gérées par l’administration' });
   if (collection === 'config' && req.user.role !== 'admin') return res.status(403).json({ error: 'Accès administrateur requis' });
   if (collection === 'config' && !validConfig(doc)) return res.status(400).json({ error: 'Configuration de tarifs invalide' });
   if (collection === 'campaigns') {
     const stored = await pool.query('SELECT * FROM campaigns WHERE id=$1 FOR UPDATE', [id]);
+    if (stored.rows[0] && req.user.role !== 'admin' && !(await ownedShopIds(req.user.sub)).includes(stored.rows[0].vendor_id)) {
+      return res.status(403).json({ error: 'Cette ressource ne concerne pas votre boutique' });
+    }
     if (doc.status === 'cancelled' && stored.rows[0] &&
         (stored.rows[0].status === 'awaiting_payment' || req.user.role === 'admin')) {
       const result = await pool.query(
@@ -528,32 +665,6 @@ app.put('/api/collections/:collection/:id', authRequired, async (req, res) => {
       [id, doc.vendor, productId, product.name || product.n || productId, days, price]
     );
     return res.status(201).json(typedDoc('campaigns', result.rows[0]));
-  }
-  if (collection === 'products') {
-    // Le stock du document n'est qu'une déclaration initiale : le stock de référence est `inventory`.
-    const declaredStock = declaredStockOrNull(doc.stock);
-    if (declaredStock === undefined) return res.status(400).json({ error: 'Le stock doit être un entier positif ou nul' });
-    const { stock: _ignored, reserved_stock: _r, available_stock: _a, ...productDoc } = doc;
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(
-        `INSERT INTO collection_docs (collection, id, doc)
-         VALUES ('products',$1,$2)
-         ON CONFLICT (collection,id) DO UPDATE SET doc=EXCLUDED.doc, updated_at=NOW()`,
-        [id, JSON.stringify(productDoc)]
-      );
-      if (declaredStock !== null) await declareInitialStock(client, id, declaredStock, { actor: req.user.sub });
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => {});
-      console.error('Product document save failed:', error);
-      return res.status(500).json({ error: 'Impossible d’enregistrer le produit' });
-    } finally {
-      client.release();
-    }
-    const [saved] = await withInventoryDocs([{ doc: productDoc }]);
-    return res.json(saved);
   }
   const result = await pool.query(
     `INSERT INTO collection_docs (collection, id, doc)
@@ -1654,6 +1765,24 @@ app.get('/api/carts/me', authRequired, async (req, res) => {
 app.put('/api/carts/me', authRequired, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   if (!Array.isArray(req.body.items)) return res.status(400).json({ error: 'items doit être un tableau' });
+  if (req.body.items.length > 100) return res.status(400).json({ error: 'Panier trop volumineux' });
+  const items = [];
+  for (const item of req.body.items) {
+    const quantity = item?.q ?? item?.quantity;
+    if (typeof item?.id !== 'string' || !item.id || item.id.length > 80 || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+      return res.status(400).json({ error: 'Ligne de panier invalide' });
+    }
+    items.push({ id: item.id, q: quantity });
+  }
+  const ids = [...new Set(items.map(item => item.id))];
+  if (ids.length) {
+    const known = await pool.query(
+      `SELECT id FROM products WHERE id = ANY($1) UNION SELECT id FROM collection_docs WHERE collection='products' AND id = ANY($1)`,
+      [ids]
+    );
+    if (known.rowCount !== ids.length) return res.status(400).json({ error: 'Produit inconnu dans le panier' });
+  }
+  req.body.items = items;
   await pool.query(
     `INSERT INTO carts (user_id, items) VALUES ($1,$2)
      ON CONFLICT (user_id) DO UPDATE SET items=EXCLUDED.items, updated_at=NOW()`,
@@ -1674,11 +1803,11 @@ app.use((req, res) => {
   }
 });
 
-app.use((error, _req, res, next) => {
+app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
-  console.error('Unhandled request error:', error);
-  res.status(error.message === 'Origine CORS non autorisée' ? 403 : 500)
-    .json({ error: 'Erreur interne du serveur' });
+  if (error.message === 'Origine CORS non autorisée') return res.status(403).json({ error: 'Erreur interne du serveur' });
+  const errorId = logError(`${req.method} ${req.path}`, error);
+  res.status(500).json({ error: 'Erreur interne du serveur', errorId });
 });
 
 async function runReservationExpiry() {

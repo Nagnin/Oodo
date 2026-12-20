@@ -143,3 +143,23 @@ Sans `TEST_DATABASE_URL`, ils sont ignorés (et signalés comme tels).
 # Oodo
 # Oodo
 # Oodo
+
+## Droits d'accès, retraits et journal d'audit
+
+- **Propriété vérifiée sur les données stockées** : boutiques, produits et retraits sont contrôlés
+  d'après ce qui est en base, jamais d'après ce que le client déclare. Un vendeur ne peut ni écraser la
+  boutique d'un autre, ni modifier ses produits, ni changer le propriétaire d'une boutique. Chaque écriture
+  se fait dans une transaction avec verrou par document.
+- **Retraits (`payouts`)** : le vendeur ne peut que créer une demande (statut imposé à `demandé`), entière,
+  d'au moins 5 000 FCFA et inférieure au solde recalculé par le serveur (ventes libérées, commission déduite
+  pour le paiement à la livraison, moins les retraits non refusés). L'administrateur ne peut changer que le
+  statut (`payé`, `refusé`, `demandé`) ; un refus libère le montant.
+- **Panier** : lignes `{id, q}` validées (produit existant, quantité entière 1–99, 100 lignes max).
+- **Journal d'audit** (`audit_logs`, migration 005) : inscriptions, connexions (y compris refusées),
+  déconnexions, écritures boutique/produit/retrait et refus. Aucun mot de passe ni jeton n'y figure.
+- **Erreurs** : les erreurs 500 renvoient un `errorId` retrouvable dans les logs serveur.
+- **Proxy** : `TRUST_PROXY_HOPS=1` derrière nginx pour que l'IP (limitation de débit, audit) soit correcte.
+  Délais de connexion PostgreSQL configurables (`PG_*`, voir `.env.example`).
+
+Limites connues : le frontend n'a pas été testé dans un vrai navigateur ; un produit créé sans boutique
+reste modifiable par tout vendeur (comportement historique conservé).
