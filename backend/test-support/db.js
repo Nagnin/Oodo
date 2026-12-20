@@ -8,6 +8,10 @@ export const testDatabaseUrl = process.env.TEST_DATABASE_URL || '';
 export async function createTestDatabase({ until } = {}) {
   const admin = new pg.Pool({ connectionString: testDatabaseUrl, max: 1 });
   const schema = `t_${randomBytes(6).toString('hex')}`;
+  // Les fichiers de test tournent en parallèle : sur une base neuve, plusieurs `CREATE EXTENSION`
+  // simultanés se heurtent. On crée l'extension une fois, sous verrou, avant les migrations.
+  await admin.query('SELECT pg_advisory_lock(727001)');
+  try { await admin.query('CREATE EXTENSION IF NOT EXISTS pgcrypto'); } finally { await admin.query('SELECT pg_advisory_unlock(727001)'); }
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({
     connectionString: testDatabaseUrl,
