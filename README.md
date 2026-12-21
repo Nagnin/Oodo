@@ -163,3 +163,7 @@ Sans `TEST_DATABASE_URL`, ils sont ignorés (et signalés comme tels).
 
 Limites connues : le frontend n'a pas été testé dans un vrai navigateur ; un produit créé sans boutique
 reste modifiable par tout vendeur (comportement historique conservé).
+
+## Archivage des produits
+
+Un vendeur n'efface pas un produit, il l'**archive** (`POST /api/products/:id/archive`, `/restore` pour le remettre en vente). Un produit archivé disparaît du catalogue public, ne peut plus être commandé ni mis au panier, mais l'historique des ventes et l'inventaire sont conservés. Seuls sa boutique et les administrateurs le voient encore. Modifier la fiche d'un produit archivé ne le désarchive pas. Table : `product_archives` (migration 007).
