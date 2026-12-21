@@ -16,6 +16,7 @@ du dépôt GitHub, ou contactez directement le propriétaire du dépôt.
 | Stock | Inventaire réel + réservations (voir README) : pas de stock négatif, pas de survente, pas de stock inventé. |
 | Paiements | Webhooks signés par fournisseur (`*_WEBHOOK_SECRET`), traitement idempotent. |
 | En-têtes | `helmet` (CSP avec `unsafe-inline` car la SPA est un fichier unique), CORS limité à `CORS_ORIGINS`. |
+| Réinitialisation | Code de 8 caractères émis par un administrateur, haché, valable 30 min, 5 essais, à usage unique ; toutes les sessions de la personne sont fermées à l'utilisation. |
 | Audit | Table `audit_logs` : connexions (y compris refusées), écritures sensibles, refus. Aucun secret stocké. |
 | Erreurs | Réponse 500 générique + `errorId` ; le détail reste dans les logs serveur. |
 
@@ -24,7 +25,7 @@ du dépôt GitHub, ou contactez directement le propriétaire du dépôt.
 - Les jetons sont conservés dans `localStorage` côté navigateur (lisibles par un script injecté).
 - Un produit créé sans boutique reste modifiable par tout vendeur (héritage de l'ancien comportement).
 - Le journal d'audit n'a pas de politique de rétention : prévoir une purge ou un archivage.
-- Pas d'authentification à deux facteurs ni de réinitialisation de mot de passe.
+- Pas d'authentification à deux facteurs. La réinitialisation du mot de passe passe par le support : l'administrateur génère un code à usage unique après avoir vérifié l'identité de la personne (aucun SMS n'est envoyé). Une réinitialisation automatique par SMS demanderait un fournisseur SMS.
 - Le frontend n'a pas de tests automatisés dans un navigateur.
 
 ## Secrets
