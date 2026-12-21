@@ -15,6 +15,7 @@ import {
   revokeSession, revokeSessionByRefreshToken, rotateRefreshToken,
 } from './auth/sessions.js';
 import { auditLog } from './auth/audit.js';
+import { issueResetCode, consumeResetCode, RESET_TTL_MINUTES } from './auth/password-reset.js';
 import { calculateCommission } from './domain/money.js';
 import { resolveSaleTransition } from './domain/sales.js';
 import { getPaymentProvider, providerForMethod, supportedPaymentProviders } from './payments/providers.js';
@@ -216,6 +217,59 @@ app.post('/api/auth/login', authRateLimit, async (req, res) => {
   const { password_hash, ...safeUser } = user;
   await auditLog(pool, req, { action: 'auth.login', resource: 'user', resourceId: user.id, userId: user.id });
   res.json(await sessionResponse(req, safeUser));
+});
+
+// Un administrateur émet un code à usage unique après avoir vérifié l'identité de la personne.
+app.post('/api/admin/password-resets', authRequired, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Accès administrateur requis' });
+  const phone = String(req.body?.phone ?? '').trim();
+  if (!phone) return res.status(400).json({ error: 'Téléphone requis' });
+  const found = await pool.query('SELECT id, name, phone, role FROM users WHERE phone=$1', [phone]);
+  const user = found.rows[0];
+  if (!user) {
+    await auditLog(pool, req, { action: 'auth.reset_issue', resource: 'user', outcome: 'denied', details: { reason: 'inconnu' } });
+    return res.status(404).json({ error: 'Aucun compte pour ce numéro' });
+  }
+  if (user.role === 'admin' && user.id !== req.user.sub) {
+    await auditLog(pool, req, { action: 'auth.reset_issue', resource: 'user', resourceId: user.id, outcome: 'denied', details: { reason: 'compte administrateur' } });
+    return res.status(403).json({ error: 'Le mot de passe d’un autre administrateur ne se réinitialise pas ici' });
+  }
+  const { code, expiresAt } = await issueResetCode(pool, user.id, req.user.sub);
+  await auditLog(pool, req, { action: 'auth.reset_issue', resource: 'user', resourceId: user.id });
+  res.status(201).json({ code, expiresAt, validMinutes: RESET_TTL_MINUTES, user: { name: user.name, phone: user.phone } });
+});
+
+app.post('/api/auth/reset-password', authRateLimit, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  const phone = String(req.body?.phone ?? '').trim();
+  const code = req.body?.code;
+  const password = req.body?.password;
+  if (!phone || !code || typeof password !== 'string') return res.status(400).json({ error: 'Téléphone, code et nouveau mot de passe requis' });
+  if (password.length < 8) return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères' });
+  const invalid = () => res.status(400).json({ error: 'Code invalide ou expiré. Demandez un nouveau code au support.' });
+  const found = await pool.query('SELECT id FROM users WHERE phone=$1', [phone]);
+  const user = found.rows[0];
+  if (!user) { await bcrypt.hash(password, 12); return invalid(); } // coût comparable : pas de distinction par le temps
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const outcome = await consumeResetCode(client, user.id, code);
+    if (outcome !== 'ok') {
+      await client.query('COMMIT'); // l'essai raté reste compté
+      await auditLog(pool, req, { action: 'auth.reset_password', resource: 'user', resourceId: user.id, userId: user.id, outcome: 'denied' });
+      return invalid();
+    }
+    await client.query('UPDATE users SET password_hash=$2 WHERE id=$1', [user.id, await bcrypt.hash(password, 12)]);
+    const closed = await revokeAllSessions(client, user.id, 'password_reset');
+    await client.query('COMMIT');
+    await auditLog(pool, req, { action: 'auth.reset_password', resource: 'user', resourceId: user.id, userId: user.id, details: { sessions: closed } });
+    res.json({ ok: true });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 
 app.post('/api/auth/refresh', refreshRateLimit, async (req, res) => {

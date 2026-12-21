@@ -25,6 +25,7 @@ TRUST_PROXY_HOPS=2
 | `AUTH_RATE_LIMIT` | tentatives login/inscription par IP et 15 min | 10 |
 | `JWT_ACCESS_EXPIRES_IN` | durée du jeton d'accès | 15m |
 | `REFRESH_TOKEN_TTL_DAYS`, `SESSION_MAX_DAYS`, `REFRESH_GRACE_SECONDS` | durée des sessions | 7, 30, 10 |
+| `PASSWORD_RESET_TTL_MINUTES` | validité d'un code de réinitialisation | 30 |
 | `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS` | pool PostgreSQL | 20, 5000, 30000, 30000 |
 | `*_API_KEY`, `*_WEBHOOK_SECRET` | fournisseurs de paiement (voir `backend/.env.example`) | vide |
 
@@ -59,6 +60,9 @@ gunzip -c oodo-AAAA-MM-JJ.sql.gz | docker compose exec -T postgres psql -U oodo 
 - Réservations expirées et sessions périmées sont purgées automatiquement par le serveur.
 - Journal d'audit : `SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50;`
 
+## 5 bis. Mot de passe oublié
+Un utilisateur qui a perdu son mot de passe contacte le support. Un administrateur vérifie son identité, ouvre **Administration → Comptes**, saisit le numéro et génère un code, qu'il communique à la personne. Celle-ci l'entre sur la page « Mot de passe oublié ? ». Le code n'est affiché qu'une fois.
+
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
 - [ ] `JWT_SECRET` et `POSTGRES_PASSWORD` forts, `.env` hors dépôt
@@ -66,4 +70,5 @@ gunzip -c oodo-AAAA-MM-JJ.sql.gz | docker compose exec -T postgres psql -U oodo 
 - [ ] Sauvegarde automatique + restauration testée
 - [ ] Webhooks de paiement configurés avec leurs secrets
 - [ ] Paiements testés en environnement sandbox de chaque opérateur
+- [ ] Au moins un compte administrateur de secours, et une procédure pour vérifier l'identité avant de générer un code
 - [ ] Les limites de `SECURITY.md` sont comprises et acceptées
