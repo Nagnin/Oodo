@@ -7,6 +7,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
+import { createSmsProvider, toInternational } from './sms/index.js';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -93,6 +94,11 @@ const authRateLimit = [
   rateLimit({ ...authLimiterOptions, limit: intEnv('AUTH_RATE_LIMIT_IP', 200), keyGenerator: req => ipKeyGenerator(req.ip) }),
   rateLimit({ ...authLimiterOptions, limit: intEnv('AUTH_RATE_LIMIT_PHONE', 50), keyGenerator: req => `tel|${phoneKey(req)}` }),
 ];
+
+const smsProvider = createSmsProvider(); // null = pas de SMS : réinitialisation par un administrateur uniquement
+const SMS_COOLDOWN_SECONDS = intEnv('SMS_RESET_COOLDOWN_SECONDS', 60);
+const SMS_MAX_PER_HOUR = intEnv('SMS_RESET_MAX_PER_HOUR', 5);
+
 
 // Le renouvellement est plus fréquent qu'une connexion (toutes les 15 minutes par appareil).
 const refreshRateLimit = rateLimit({
@@ -248,6 +254,49 @@ app.post('/api/admin/password-resets', authRequired, async (req, res) => {
   const { code, expiresAt } = await issueResetCode(pool, user.id, req.user.sub);
   await auditLog(pool, req, { action: 'auth.reset_issue', resource: 'user', resourceId: user.id });
   res.status(201).json({ code, expiresAt, validMinutes: RESET_TTL_MINUTES, user: { name: user.name, phone: user.phone } });
+});
+
+// Le frontend n'affiche « Recevoir le code par SMS » que si l'envoi est configuré.
+app.get('/api/auth/capabilities', (_req, res) => res.json({ smsReset: Boolean(smsProvider) }));
+
+// Réinitialisation par SMS. La réponse est identique que le numéro existe ou non (pas d'énumération de comptes) ;
+// l'envoi se fait après la réponse. Les comptes administrateurs sont exclus : ils passent par un autre administrateur.
+// Délai minimal entre deux envois et plafond horaire par compte : un SMS coûte de l'argent et peut servir à harceler.
+app.post('/api/auth/forgot-password', authRateLimit, async (req, res) => {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (!smsProvider) return res.status(501).json({ error: 'L\'envoi par SMS n\'est pas disponible. Contactez le support.' });
+  const phone = String(req.body?.phone ?? '').trim();
+  if (!phone) return res.status(400).json({ error: 'Téléphone requis' });
+  res.status(202).json({ ok: true, validMinutes: RESET_TTL_MINUTES });
+  try {
+    const found = await pool.query('SELECT id, role FROM users WHERE phone=$1', [phone]);
+    const user = found.rows[0];
+    if (!user || user.role === 'admin') {
+      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user?.id, outcome: 'denied', details: { reason: user ? 'compte administrateur' : 'inconnu' } });
+      return;
+    }
+    const recent = await pool.query(
+      `SELECT count(*) FILTER (WHERE created_at > NOW() - make_interval(secs => $2))::int AS cooldown,
+              count(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour')::int AS hour
+       FROM password_resets WHERE user_id=$1 AND created_by='sms'`,
+      [user.id, SMS_COOLDOWN_SECONDS]
+    );
+    if (recent.rows[0].cooldown > 0 || recent.rows[0].hour >= SMS_MAX_PER_HOUR) {
+      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user.id, outcome: 'denied', details: { reason: 'trop fréquent' } });
+      return;
+    }
+    const { code } = await issueResetCode(pool, user.id, 'sms');
+    try {
+      await smsProvider.send(toInternational(phone), `Oodo : votre code de réinitialisation est ${code} (valable ${RESET_TTL_MINUTES} min). Ne le partagez avec personne.`);
+      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user.id, details: { provider: smsProvider.name } });
+    } catch (error) {
+      await pool.query('UPDATE password_resets SET superseded_at = NOW() WHERE user_id=$1 AND used_at IS NULL AND superseded_at IS NULL', [user.id]);
+      logError('Envoi du SMS de réinitialisation', error);
+      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user.id, outcome: 'error', details: { provider: smsProvider.name } });
+    }
+  } catch (error) {
+    logError('Réinitialisation par SMS', error);
+  }
 });
 
 app.post('/api/auth/reset-password', authRateLimit, async (req, res) => {

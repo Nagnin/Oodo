@@ -9,6 +9,7 @@ COPY server.js ./
 COPY auth ./auth
 COPY domain ./domain
 COPY payments ./payments
+COPY sms ./sms
 COPY db ./db
 COPY scripts ./scripts
 
