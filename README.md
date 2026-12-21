@@ -121,7 +121,7 @@ Limites connues : un remboursement ou un litige après expédition ne remet pas 
 - `POST /api/auth/refresh` `{ refreshToken }` échange le refresh token contre une nouvelle paire (rotation atomique). La session expire après `REFRESH_TOKEN_TTL_DAYS` jours d'inactivité (7 par défaut) et au plus tard après `SESSION_MAX_DAYS` jours (30).
 - **Réutilisation d'un refresh token déjà utilisé** (au-delà de `REFRESH_GRACE_SECONDS`, 10 s) : toute la session est révoquée, car le jeton a probablement été volé. Deux requêtes simultanées avec le même jeton (deux onglets) reçoivent `409 REFRESH_IN_PROGRESS` sans révocation.
 - `POST /api/auth/logout` ferme la session (jeton d'accès et/ou `refreshToken` dans le corps ; idempotent, utilisable avec un jeton expiré). `POST /api/auth/logout-all` ferme toutes les sessions de l'utilisateur.
-- Les connexions et inscriptions sont limitées à `AUTH_RATE_LIMIT` tentatives (10 par défaut) par IP et par 15 minutes ; le renouvellement a sa propre limite.
+- Les connexions et inscriptions sont limitées par couple (IP, téléphone) à `AUTH_RATE_LIMIT` tentatives (10 par défaut) par 15 minutes, avec des plafonds plus larges par IP (`AUTH_RATE_LIMIT_IP`) et par téléphone (`AUTH_RATE_LIMIT_PHONE`) ; le renouvellement a sa propre limite.
 - Les sessions expirées sont purgées automatiquement.
 
 **Déploiement** : les jetons émis avant cette version (sans `sid`) sont refusés ; chaque utilisateur doit se reconnecter une fois.

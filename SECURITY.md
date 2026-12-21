@@ -10,7 +10,8 @@ du dépôt GitHub, ou contactez directement le propriétaire du dépôt.
 | Authentification | Jeton d'accès HS256 de 15 min (`iss=oodo`, `aud=oodo-api`) lié à une session en base, relue à chaque requête ; le rôle vient de la base. |
 | Sessions | Refresh token opaque, haché (SHA-256), à usage unique ; réutilisation après rotation = session révoquée. Déconnexion et « déconnecter partout » effectives immédiatement. |
 | Mots de passe | bcrypt (coût 12), 8 caractères minimum. |
-| Limitation de débit | `/api/auth/register` et `/login` : `AUTH_RATE_LIMIT` par 15 min et par IP (10 par défaut) ; `/refresh` : 60 par 15 min. |
+| Base de données | L'application se connecte avec un rôle PostgreSQL limité (`APP_DB_USER`) : lecture/écriture des données, aucun droit de modifier le schéma, de vider une table ni de lire l'historique des migrations ; le journal d'audit est en ajout seul. Les migrations tournent avec le compte propriétaire (`POSTGRES_USER`). |
+| Limitation de débit | `/api/auth/register` et `/login` : trois plafonds par 15 min : `AUTH_RATE_LIMIT` par couple (IP, téléphone) (10 par défaut), `AUTH_RATE_LIMIT_IP` par IP (200) et `AUTH_RATE_LIMIT_PHONE` par téléphone (50). Sur réseau mobile, beaucoup d'utilisateurs partagent une IP : la limite fine est donc par compte visé. Contrepartie : un attaquant qui dépasse 50 essais sur un numéro bloque aussi son propriétaire 15 min. `/refresh` : 60 par 15 min. |
 | Propriété | Boutiques, produits, retraits, campagnes : contrôlés d'après les données stockées, sous verrou transactionnel. |
 | Argent | Retraits validés côté serveur (montant, solde recalculé, statut) ; ventes, ledger et livraisons non modifiables par l'API générique ; commissions calculées côté serveur. |
 | Stock | Inventaire réel + réservations (voir README) : pas de stock négatif, pas de survente, pas de stock inventé. |

@@ -62,6 +62,9 @@ test('un produit archivé ne peut plus être commandé ni ajouté au panier ; re
   await archive(a, a.productId);
   const blocked = await placeOrder(buyer, a.productId, a.shopId);
   assert.equal(blocked.status, 400, JSON.stringify(blocked.body));
+  assert.deepEqual(blocked.body.unavailable.map(item => item.id), [a.productId]);
+  assert.match(blocked.body.error, /ne sont plus en vente/);
+  assert.ok(blocked.body.unavailable[0].name && blocked.body.error.includes(blocked.body.unavailable[0].name), 'le produit est nommé');
   const cart = await http('PUT', '/api/carts/me', { token: buyer.token, body: { items: [{ id: a.productId, q: 1 }] } });
   assert.equal(cart.status, 400);
   assert.equal((await restore(a, a.productId)).body.archived, false);

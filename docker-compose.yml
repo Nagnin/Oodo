@@ -23,7 +23,10 @@ services:
       PGDATABASE: ${POSTGRES_DB:-oodo}
       PGUSER: ${POSTGRES_USER:-oodo}
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    command: ["npm", "run", "db:migrate"]
+      APP_DB_USER: ${APP_DB_USER:-oodo_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env (16+ characters)}
+    # Le compte propriétaire (POSTGRES_USER) applique les migrations, puis crée/actualise le rôle limité de l'application.
+    command: ["sh", "-c", "npm run db:migrate && npm run db:grant-app"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -37,8 +40,8 @@ services:
       PGHOST: postgres
       PGPORT: 5432
       PGDATABASE: ${POSTGRES_DB:-oodo}
-      PGUSER: ${POSTGRES_USER:-oodo}
-      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGUSER: ${APP_DB_USER:-oodo_app}
+      PGPASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env (16+ characters)}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
       REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-7}
@@ -49,6 +52,8 @@ services:
       PAYMENT_RETURN_URL: ${PAYMENT_RETURN_URL:-}
       REFRESH_GRACE_SECONDS: ${REFRESH_GRACE_SECONDS:-10}
       AUTH_RATE_LIMIT: ${AUTH_RATE_LIMIT:-10}
+      AUTH_RATE_LIMIT_IP: ${AUTH_RATE_LIMIT_IP:-200}
+      AUTH_RATE_LIMIT_PHONE: ${AUTH_RATE_LIMIT_PHONE:-50}
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-}
       PG_POOL_MAX: ${PG_POOL_MAX:-20}
     depends_on:

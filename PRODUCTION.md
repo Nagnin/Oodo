@@ -8,6 +8,7 @@ Créer un fichier `.env` à la racine (jamais commité) :
 
 ```
 POSTGRES_PASSWORD=<mot de passe fort>
+APP_DB_PASSWORD=<autre mot de passe fort, 16 caractères minimum>
 JWT_SECRET=<openssl rand -hex 32>
 CORS_ORIGINS=https://example.com
 PUBLIC_API_URL=https://example.com
@@ -17,12 +18,15 @@ TRUST_PROXY_HOPS=2
 
 | Variable | Rôle | Défaut |
 |---|---|---|
-| `POSTGRES_PASSWORD` | mot de passe de la base (obligatoire) | – |
+| `POSTGRES_PASSWORD` | mot de passe du propriétaire de la base, utilisé seulement par les migrations (obligatoire) | – |
+| `APP_DB_USER` / `APP_DB_PASSWORD` | rôle PostgreSQL limité utilisé par l'application (mot de passe obligatoire, 16 caractères minimum) | `oodo_app` / – |
 | `JWT_SECRET` | signature des jetons, ≥ 32 car. (obligatoire) | – |
 | `CORS_ORIGINS` | origines autorisées, séparées par des virgules | vide |
 | `PUBLIC_API_URL`, `PAYMENT_RETURN_URL` | URLs publiques pour les paiements | vide |
 | `TRUST_PROXY_HOPS` | nombre de proxys devant l'app (2 avec `deploy/nginx-tls.conf` + conteneur `frontend`) ; sinon l'IP vue est celle du proxy et la limitation de débit s'applique à tous ensemble | non défini |
-| `AUTH_RATE_LIMIT` | tentatives login/inscription par IP et 15 min | 10 |
+| `AUTH_RATE_LIMIT` | tentatives login/inscription par couple (IP, téléphone) et 15 min | 10 |
+| `AUTH_RATE_LIMIT_IP` | plafond par IP, tous comptes confondus (réseaux mobiles partagés) | 200 |
+| `AUTH_RATE_LIMIT_PHONE` | plafond par téléphone, toutes IP confondues | 50 |
 | `JWT_ACCESS_EXPIRES_IN` | durée du jeton d'accès | 15m |
 | `REFRESH_TOKEN_TTL_DAYS`, `SESSION_MAX_DAYS`, `REFRESH_GRACE_SECONDS` | durée des sessions | 7, 30, 10 |
 | `PASSWORD_RESET_TTL_MINUTES` | validité d'un code de réinitialisation | 30 |
@@ -65,7 +69,7 @@ Un utilisateur qui a perdu son mot de passe contacte le support. Un administrate
 
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
-- [ ] `JWT_SECRET` et `POSTGRES_PASSWORD` forts, `.env` hors dépôt
+- [ ] `JWT_SECRET`, `POSTGRES_PASSWORD` et `APP_DB_PASSWORD` forts et différents, `.env` hors dépôt
 - [ ] `TRUST_PROXY_HOPS` réglé selon votre chaîne de proxys
 - [ ] Sauvegarde automatique + restauration testée
 - [ ] Webhooks de paiement configurés avec leurs secrets
