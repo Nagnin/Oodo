@@ -457,7 +457,7 @@ async function apiRequest(path,options={},retried=false){
  const response=await fetch('/api'+path,{...options,headers});
  if(response.status===401&&token&&!retried&&!path.startsWith('/auth/')&&await renewSession())return apiRequest(path,options,true);
  const body=await response.json().catch(()=>({}));
- if(!response.ok){const error=new Error(body.error||'Erreur de communication avec le serveur');error.status=response.status;throw error}
+ if(!response.ok){const error=new Error(body.error||'Erreur de communication avec le serveur');error.status=response.status;error.unavailable=body.unavailable;throw error}
  return body;
 }
 const IC={
@@ -1409,7 +1409,7 @@ return{id:oid+'-'+vid,orderId:oid,buyer:myId(),buyerFirst:(C.nom||S.user.name).s
    catch(paymentError){S.paymentMessage='La commande est enregistrée, mais le paiement n’a pas pu être lancé : '+paymentError.message;save()}
   }else S.paymentMessage='';
   location.hash='confirmation';
- }catch(error){$('#e3').textContent=error.message}
+ }catch(error){if(Array.isArray(error.unavailable)){const gone=new Set(error.unavailable.map(u=>u.id));S.cart=S.cart.filter(l=>!gone.has(l.id));save();counts()}$('#e3').textContent=error.message+(Array.isArray(error.unavailable)?' (ils ont été retirés du panier automatiquement)':'')}
 })()}
 if(k==='reset'){
  const phone=d.tel.replace(/\D/g,'');

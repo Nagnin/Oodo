@@ -199,3 +199,26 @@ test('la limitation de débit bloque les tentatives de connexion répétées', {
     strict.stop();
   }
 });
+
+test('limitation de débit : deux téléphones derrière la même IP ne se bloquent pas entre eux', { skip }, async () => {
+  const strict = await startServer(db, { AUTH_RATE_LIMIT: '3' });
+  try {
+    const attempt = phone => strict.http('POST', '/api/auth/login', { body: { phone, password: 'x'.repeat(10) } });
+    for (let i = 0; i < 4; i += 1) await attempt('+2250100000001');
+    assert.equal((await attempt('+2250100000001')).status, 429, 'le compte ciblé est limité');
+    assert.equal((await attempt('+2250100000002')).status, 401, "un autre utilisateur de la même IP n'est pas bloqué");
+  } finally {
+    strict.stop();
+  }
+});
+
+test('limitation de débit : plafond par IP et par téléphone contre les attaques réparties', { skip }, async () => {
+  const strict = await startServer(db, { AUTH_RATE_LIMIT: '100', AUTH_RATE_LIMIT_IP: '4' });
+  try {
+    const statuses = [];
+    for (let i = 0; i < 6; i += 1) statuses.push((await strict.http('POST', '/api/auth/login', { body: { phone: `+22501000001${i}0`, password: 'x'.repeat(10) } })).status);
+    assert.deepEqual(statuses, [401, 401, 401, 401, 429, 429]);
+  } finally {
+    strict.stop();
+  }
+});

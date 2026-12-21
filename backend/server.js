@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -75,13 +75,24 @@ app.use(express.json({
   },
 }));
 
-const authRateLimit = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: Number(process.env.AUTH_RATE_LIMIT) > 0 ? Number(process.env.AUTH_RATE_LIMIT) : 10,
+const intEnv = (name, fallback) => (Number(process.env[name]) > 0 ? Math.floor(Number(process.env[name])) : fallback);
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const authLimiterOptions = {
+  windowMs: AUTH_WINDOW_MS,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   message: { error: 'Trop de tentatives. Réessayez dans quelques minutes.' },
-});
+};
+const phoneKey = req => String(req.body?.phone ?? '').replace(/\D/g, '').slice(-10) || 'sans-telephone';
+
+// Sur réseau mobile, des centaines de clients partagent la même adresse IP (CGNAT) : une limite par IP seule
+// bloquerait des utilisateurs légitimes. On limite donc surtout par couple (IP, téléphone), avec deux plafonds plus larges :
+// un par IP (tous comptes confondus) et un par téléphone (contre les attaques réparties sur plusieurs IP).
+const authRateLimit = [
+  rateLimit({ ...authLimiterOptions, limit: intEnv('AUTH_RATE_LIMIT', 10), keyGenerator: req => `${ipKeyGenerator(req.ip)}|${phoneKey(req)}` }),
+  rateLimit({ ...authLimiterOptions, limit: intEnv('AUTH_RATE_LIMIT_IP', 200), keyGenerator: req => ipKeyGenerator(req.ip) }),
+  rateLimit({ ...authLimiterOptions, limit: intEnv('AUTH_RATE_LIMIT_PHONE', 50), keyGenerator: req => `tel|${phoneKey(req)}` }),
+];
 
 // Le renouvellement est plus fréquent qu'une connexion (toutes les 15 minutes par appareil).
 const refreshRateLimit = rateLimit({
@@ -1095,7 +1106,15 @@ app.post('/api/orders', authRequired, async (req, res) => {
     const missing = ids.filter(id => !products.has(id));
     if (missing.length) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Certains produits sont introuvables ou indisponibles.' });
+      // On nomme les produits retirés de la vente (archivés ou supprimés) pour que l'acheteur sache quoi retirer du panier.
+      const named = await pool.query(`SELECT id, doc->>'name' AS name FROM collection_docs WHERE collection='products' AND id = ANY($1::text[])`, [missing]);
+      const names = new Map(named.rows.map(row => [row.id, row.name]));
+      const unavailable = missing.map(id => ({ id, name: names.get(id) || null }));
+      const label = unavailable.map(item => item.name || 'un produit').join(', ');
+      return res.status(400).json({
+        error: `Ces produits ne sont plus en vente : ${label}. Retirez-les de votre panier pour continuer.`,
+        unavailable,
+      });
     }
 
     const cfg = await loadConfig(client);
