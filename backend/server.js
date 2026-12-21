@@ -330,6 +330,7 @@ app.get('/api/products', async (req, res) => {
     values.push(`%${String(search)}%`);
     where.push(`name ILIKE $${values.length}`);
   }
+  where.push('NOT EXISTS (SELECT 1 FROM product_archives a WHERE a.product_id = products.id)');
   values.push(Math.min(Number(limit) || 40, 100));
   const sql = `SELECT * FROM products${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT $${values.length}`;
   const result = await pool.query(sql, values);
@@ -383,6 +384,35 @@ app.post('/api/products', authRequired, async (req, res) => {
 });
 
 // Ajustement tracé du stock physique (réception, casse, inventaire) ou première déclaration.
+// Archiver / restaurer un produit : réservé au propriétaire de la boutique ou à un administrateur.
+// Idempotent. Les ventes passées et l'inventaire ne sont pas touchés.
+async function setProductArchived(req, res, archived) {
+  if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
+  if (!['vendor', 'admin'].includes(req.user.role)) return res.status(403).json({ error: 'Accès vendeur requis' });
+  const productId = String(req.params.id);
+  const action = archived ? 'product.archive' : 'product.restore';
+  const shopId = await productShopId(pool, productId);
+  const known = shopId !== null
+    || (await pool.query('SELECT 1 FROM products WHERE id=$1 UNION SELECT 1 FROM collection_docs WHERE collection=$2 AND id=$1', [productId, 'products'])).rowCount > 0;
+  if (!known) return res.status(404).json({ error: 'Produit introuvable' });
+  if (req.user.role !== 'admin' && !(await ownedShopIds(req.user.sub)).includes(shopId)) {
+    await auditLog(pool, req, { action, resource: 'products', resourceId: productId, outcome: 'denied' });
+    return res.status(403).json({ error: 'Ce produit ne concerne pas votre boutique' });
+  }
+  if (archived) {
+    await pool.query(
+      'INSERT INTO product_archives (product_id, archived_by) VALUES ($1,$2) ON CONFLICT (product_id) DO NOTHING',
+      [productId, req.user.sub]
+    );
+  } else {
+    await pool.query('DELETE FROM product_archives WHERE product_id=$1', [productId]);
+  }
+  await auditLog(pool, req, { action, resource: 'products', resourceId: productId });
+  res.json({ id: productId, archived });
+}
+app.post('/api/products/:id/archive', authRequired, (req, res) => setProductArchived(req, res, true));
+app.post('/api/products/:id/restore', authRequired, (req, res) => setProductArchived(req, res, false));
+
 app.post('/api/products/:id/stock', authRequired, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   if (!['vendor', 'admin'].includes(req.user.role)) return res.status(403).json({ error: 'Accès vendeur requis' });
@@ -770,7 +800,21 @@ app.get('/api/collections/:collection', async (req, res) => {
       'SELECT doc FROM collection_docs WHERE collection=$1 ORDER BY updated_at DESC',
       [collection]
     );
-    if (collection === 'products') return res.json(await withInventoryDocs(result.rows));
+    if (collection === 'products') {
+      // Les produits archivés ne sont visibles que de leur boutique et des administrateurs.
+      const archived = new Set((await pool.query('SELECT product_id FROM product_archives')).rows.map(row => row.product_id));
+      let rows = result.rows;
+      if (archived.size) {
+        const { user } = await authenticateRequest(req).catch(() => ({}));
+        const shops = user?.role === 'vendor' ? await ownedShopIds(user.sub) : [];
+        rows = rows.flatMap(row => {
+          if (!archived.has(row.doc?.id)) return [row];
+          const mine = user?.role === 'admin' || shops.includes(row.doc.v || row.doc.shop_id || row.doc.vendor);
+          return mine ? [{ doc: { ...row.doc, archived: true } }] : [];
+        });
+      }
+      return res.json(await withInventoryDocs(rows));
+    }
     return res.json(result.rows.map(row => row.doc));
   }
   {
@@ -982,6 +1026,8 @@ async function loadProductsForOrder(client, ids) {
       });
     }
   }
+  const archived = await client.query('SELECT product_id FROM product_archives WHERE product_id = ANY($1::text[])', [ids]);
+  for (const row of archived.rows) map.delete(row.product_id); // « introuvable ou indisponible »
   return map;
 }
 
@@ -1838,6 +1884,8 @@ app.put('/api/carts/me', authRequired, async (req, res) => {
       [ids]
     );
     if (known.rowCount !== ids.length) return res.status(400).json({ error: 'Produit inconnu dans le panier' });
+    const archived = await pool.query('SELECT 1 FROM product_archives WHERE product_id = ANY($1)', [ids]);
+    if (archived.rowCount) return res.status(400).json({ error: 'Un produit du panier n’est plus disponible' });
   }
   req.body.items = items;
   await pool.query(

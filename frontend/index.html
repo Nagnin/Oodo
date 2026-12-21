@@ -991,9 +991,11 @@ function normProd(d){
   sold:+d.sold||0,
   isNew:!!d.isNew||!!d.is_new||false,
   img:d.img||d.image||'',
+  archived:!!d.archived,
   x:1
  };
 }
+const ARCHIVED=[];
 function rebuild(){
  const vmap=new Map();
  [...BASE_V,...(DATA.shops||[])].forEach(v=>{if(!v||!v.id)return; vmap.set(v.id,{...(vmap.get(v.id)||{}),...v});});
@@ -1001,6 +1003,9 @@ function rebuild(){
  const pmap=new Map();
  [...BASE_P,...(DATA.products||[]).map(normProd)].forEach(p=>{if(!p||!p.id)return; const prev=pmap.get(p.id)||{}; pmap.set(p.id,{...prev,...p});});
  PRODUCTS.length=0; PRODUCTS.push(...pmap.values());
+ // Produits archivés : retirés du catalogue, visibles seulement dans l'espace de leur boutique.
+ ARCHIVED.length=0;
+ for(let i=PRODUCTS.length-1;i>=0;i--)if(PRODUCTS[i].archived)ARCHIVED.unshift(...PRODUCTS.splice(i,1));
 }
 rebuild();
 async function put(n,doc){const i=DATA[n].findIndex(x=>x.id===doc.id);i<0?DATA[n].push(doc):DATA[n][i]=doc;rebuild();
@@ -1134,7 +1139,15 @@ return vWrap('vendeur','Tableau de bord',`<p class="mut" style="margin-top:-8px"
 R['vendeur-statistiques']=()=>{const m=mine().filter(ok);return vWrap('vendeur-statistiques','Statistiques',`<div class="kpi"><div><small>Chiffre d'affaires</small><b>${fmt(m.reduce((a,s)=>a+s.sub,0))}</b></div><div><small>Commandes</small><b>${m.length}</b></div><div><small>Panier moyen</small><b>${fmt(m.length?m.reduce((a,s)=>a+s.sub,0)/m.length:0)}</b></div><div><small>Litiges</small><b>${mine().filter(s=>s.status==='dispute'||s.status==='refunded').length}</b></div></div><div class="panel">${chart2(week())}</div>`)};
 R['vendeur-commandes']=()=>vWrap('vendeur-commandes','Commandes',salesTable(mine()));
 R['vendeur-expeditions']=()=>{const a=mine().filter(s=>s.status==='preparing'),b=mine().filter(s=>s.status==='shipped');return vWrap('vendeur-expeditions','Expéditions',`<h3 style="margin-bottom:8px">À expédier</h3>${salesTable(a)}<h3 style="margin:16px 0 8px">En transit (en attente de confirmation de l'acheteur)</h3>${salesTable(b)}`)};
-R['vendeur-produits']=()=>{const l=PRODUCTS.filter(p=>p.v===myShop());return vWrap('vendeur-produits','Produits',`<div class="panel tw">${l.length?`<table><tr><th>Produit</th><th>État</th><th>Prix</th><th>Stock restant</th><th></th></tr>${l.map(p=>`<tr><td><a href="#produit-${p.id}"><b>${esc(nm(p))}</b></a></td><td>${p.cond}</td><td>${fmt(p.price)}</td><td>${stockOf(p)}</td><td>${p.x?btn(p.id,'delp','Supprimer'):''}</td></tr>`).join('')}</table>`:empty('box','Aucun produit','Ajoutez votre premier produit.')}</div><a class="btn" style="margin-top:14px" href="#vendeur-nouveau">${ic('plus')}Ajouter un produit</a>`)};
+R['vendeur-produits']=()=>{const l=PRODUCTS.filter(p=>p.v===myShop());return vWrap('vendeur-produits','Produits',`<div class="panel tw">${l.length?`<table><tr><th>Produit</th><th>État</th><th>Prix</th><th>Stock restant</th><th></th></tr>${l.map(p=>`<tr><td><a href="#produit-${p.id}"><b>${esc(nm(p))}</b></a></td><td>${p.cond}</td><td>${fmt(p.price)}</td><td>${stockOf(p)}</td><td>${p.x?btn(p.id,'arch','Archiver'):''}</td></tr>`).join('')}</table>`:empty('box','Aucun produit','Ajoutez votre premier produit.')}</div><a class="btn" style="margin-top:14px" href="#vendeur-nouveau">${ic('plus')}Ajouter un produit</a>${archivedBlock()}`)};
+function archivedBlock(){const l=ARCHIVED.filter(p=>p.v===myShop());return l.length?`<h3 style="margin-top:26px">Produits archivés</h3><p class="mut">Ces produits ne sont plus visibles dans le catalogue et ne peuvent plus être commandés. Votre historique de ventes est conservé.</p><div class="panel tw"><table><tr><th>Produit</th><th>Prix</th><th>Stock restant</th><th></th></tr>${l.map(p=>`<tr><td><b>${esc(nm(p))}</b> <span class="pill">Archivé</span></td><td>${fmt(p.price)}</td><td>${stockOf(p)}</td><td>${btn(p.id,'unarch','Restaurer')}</td></tr>`).join('')}</table></div>`:''}
+async function archiveProduct(id,on){
+ try{
+  await apiRequest('/products/'+encodeURIComponent(id)+(on?'/archive':'/restore'),{method:'POST'});
+  await syncApiData();
+  toast(on?'Produit archivé : il n\'apparaît plus dans le catalogue.':'Produit restauré : il est de nouveau en vente.');
+ }catch(error){toast(error.message||'Action impossible')}
+}
 R['vendeur-nouveau']=()=>vWrap('vendeur-nouveau','Ajouter un produit',`<form class="panel" data-form="newp"><label class="lab" for="np">Titre</label><input class="inp" id="np" name="t" required><div class="two-f"><div><label class="lab" for="nc">Catégorie</label><select class="inp" id="nc" name="cat" required><option value="" selected disabled>Choisir une catégorie</option>${CATS.map(c=>`<option value="${c.s}">${c.n} ${c.n2}</option>`).join('')}</select></div><div><label class="lab" for="ne">État</label><select class="inp" id="ne" name="cond"><option>Neuf</option><option>Occasion</option><option>Reconditionné</option></select></div><div><label class="lab" for="npr">Prix (FCFA)</label><input class="inp" id="npr" name="price" type="number" min="500" required></div><div><label class="lab" for="nold">Ancien prix (optionnel)</label><input class="inp" id="nold" name="old" type="number" min="0"></div><div><label class="lab" for="ns">Stock</label><input class="inp" id="ns" name="stock" type="number" min="1" value="1" required></div><div><label class="lab" for="nv">Commune</label><select class="inp" id="nv" name="city">${COMM.map(c=>`<option>${c}</option>`).join('')}</select></div></div><div class="note" style="margin-top:12px">Les photos seront ajoutées avec le stockage d'images. En attendant, une illustration de la catégorie est affichée.</div><button class="btn" style="margin-top:14px">Publier le produit</button></form>`);
 R['vendeur-avis']=()=>{const ids=PRODUCTS.filter(p=>p.v===myShop()).map(p=>p.id);const l=DATA.reviews.filter(r=>ids.includes(r.product));return vWrap('vendeur-avis','Avis',`<div class="panel">${l.map(r=>`<div class="fgrp"><b>${esc(r.name)}</b> <span class="stars" style="display:inline-flex">${ic('star','fill').repeat(r.rating)}</span> <small class="mut">sur ${esc(P(r.product)?.name||'')}</small><p style="margin:4px 0 0">${esc(r.text)}</p></div>`).join('')||'<p>Aucun avis pour le moment.</p>'}</div>`)};
 R['vendeur-finances']=()=>{const m=money(),wd=DATA.payouts.filter(p=>p.vendor===myShop()).sort((a,b)=>b.createdAt-a.createdAt);
@@ -1344,7 +1357,7 @@ if(el=g('[data-cq]')){const[id,o,d]=el.dataset.cq.split('|');const l=S.cart.find
 if(el=g('[data-crm]')){const[id,o]=el.dataset.crm.split('|');S.cart=S.cart.filter(x=>!(x.id===id&&x.opt===o));save();counts();render(1);return}
 if(el=g('[data-role]')){AUTH.role=el.dataset.role;render(1);return}
 if(el=g('[data-retry-payment]')){apiRequest('/orders/'+encodeURIComponent(el.dataset.retryPayment)+'/payments',{method:'POST',body:JSON.stringify({})}).then(payment=>{S.paymentMessage='En attente de confirmation du prestataire.';save();if(payment.checkoutUrl)location.assign(payment.checkoutUrl);else render(1)}).catch(error=>{S.paymentMessage='La commande est enregistrée, mais le paiement n’a pas pu être lancé : '+error.message;save();render(1)});return}
-if(el=g('[data-sale]')){const[a,b]=el.dataset.sale.split('|');if(b==='delp'){del('products',a);toast('Produit supprimé');return}saleAct(a,b,cur.startsWith('vendeur')?'Vendeur':'Acheteur');return}
+if(el=g('[data-sale]')){const[a,b]=el.dataset.sale.split('|');if(b==='arch'||b==='unarch'){archiveProduct(a,b==='arch');return}saleAct(a,b,cur.startsWith('vendeur')?'Vendeur':'Acheteur');return}
 if(el=g('[data-pay]')){const[a,b]=el.dataset.pay.split('|');const p=DATA.payouts.find(x=>x.id===a);if(p)put('payouts',{...p,status:b}).then(()=>toast('Retrait '+b));return}
 if(el=g('[data-act]')){const a=el.dataset.act;e.preventDefault();
 if(a==='logout'){const rt=refreshToken(),at=apiToken();clearTokens();if(rt||at)fetch('/api/auth/logout',{method:'POST',headers:{'Content-Type':'application/json',...(at?{Authorization:'Bearer '+at}:{})},body:JSON.stringify({refreshToken:rt}),keepalive:true}).catch(()=>{});S.user=null;UID=null;ADMIN=false;save();toast('Vous êtes déconnecté');location.hash='accueil';render()}
