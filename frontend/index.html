@@ -457,7 +457,7 @@ async function apiRequest(path,options={},retried=false){
  const response=await fetch('/api'+path,{...options,headers});
  if(response.status===401&&token&&!retried&&!path.startsWith('/auth/')&&await renewSession())return apiRequest(path,options,true);
  const body=await response.json().catch(()=>({}));
- if(!response.ok)throw new Error(body.error||'Erreur de communication avec le serveur');
+ if(!response.ok){const error=new Error(body.error||'Erreur de communication avec le serveur');error.status=response.status;throw error}
  return body;
 }
 const IC={
@@ -623,9 +623,9 @@ return `<svg viewBox="0 0 200 150" role="img" aria-label="Illustration du produi
 </script>
 <script>
 'use strict';
-const SEED={cart:[{id:'samsung-galaxy-a16',q:1,opt:''},{id:'nike-air-force-1',q:1,opt:'42'}],favs:['samsung-galaxy-a16','hp-laptop-156','smart-tv-43'],followed:[],user:null,promo:null,points:350,lastOrder:null,justOrdered:false,
-orders:[{id:'OD-240871',date:'12 déc. 2026',st:3,items:[{id:'iphone-13-128',q:1}],total:291000,mode:'domicile',pay:'Wave',addr:'Cocody, Riviera 3'},{id:'OD-238455',date:'28 nov. 2026',st:4,items:[{id:'ecouteurs-sans-fil',q:2}],total:31000,mode:'relais',pay:'Orange Money',addr:'Marcory, Zone 4'}],
-addrs:[{l:'Domicile',commune:'Cocody',q:'Riviera 3, rue des Jardins',tel:'07 08 09 10 11'}],reviewsDone:[]};
+const SEED={cart:[],favs:[],followed:[],user:null,promo:null,points:0,lastOrder:null,justOrdered:false,
+orders:[],
+addrs:[],reviewsDone:[]};
 let S=Object.assign({},SEED,store.get('oodo.v1',{}));
 S.followed=S.followed||[];S.cart=S.cart||[];S.favs=S.favs||[];
 if(!apiToken()||!S.user?.id)S.user=null;
@@ -734,7 +734,7 @@ R.promotions=()=>{const e=new Date();e.setHours(23,59,59,0);return listPage('pro
 `<a class="promo flash-card" href="#pgrid" data-scroll="pgrid" aria-label="Voir les offres de la vente flash"><div class="flash-copy"><span class="tag">Vente flash</span><h2><span>Se termine</span><span>ce soir à minuit</span></h2></div><div class="cd" id="cd" data-end="${e.getTime()}"><b>00</b><b>00</b><b>00</b></div><span class="btn flash-cta">Voir les offres ${ic('arrow')}</span></a>`,{hideCrumb:true,pageClass:'promotions-page'})+`<div class="wrap promotions-vendor"><a href="#devenir-vendeur">${nicon('store')}Devenez vendeur</a></div>`};
 R.nouveautes=()=>listPage('new',[['Nouveautés']],'Nouveautés','Nouveautés','Les derniers produits ajoutés par nos vendeurs.',()=>PRODUCTS.filter(p=>p.isNew||p.cond==='Neuf'),{});
 R.occasion=()=>listPage('occ',[['Occasion']],'Occasion et reconditionné','Occasion','Des produits d\'occasion vérifiés, jusqu\'à 40% moins chers.',()=>PRODUCTS.filter(p=>p.cond!=='Neuf'),{},`<div class="hl" style="margin-bottom:20px"><div class="panel"><b>Vendeur vérifié</b><span class="mut">Identité contrôlée avant toute mise en vente.</span></div><div class="panel"><b>Garantie de 6 mois</b><span class="mut">Sur les produits reconditionnés Oodo.</span></div><div class="panel"><b>Retour sous 7 jours</b><span class="mut">Si le produit ne correspond pas à l'annonce.</span></div></div>`);
-R.recherche=()=>{const q=(S.q||'').toLowerCase().trim();return listPage('s:'+q,[['Recherche']],q?`Résultats pour « ${esc(S.q)} »`:'Tous les produits',q?esc(S.q):'','Affinez avec les filtres à gauche.',()=>PRODUCTS.filter(p=>!q||(nm(p)+catBy(p.cat).n+catBy(p.cat).n2+p.cond).toLowerCase().includes(q)),{})};
+R.recherche=()=>{const q=(S.q||'').toLowerCase().trim();return listPage('s:'+q,[['Recherche']],q?`Résultats pour « ${esc(S.q)} »`:'Tous les produits',q?esc(S.q):'','Affinez avec les filtres à gauche.',()=>PRODUCTS.filter(p=>!q||(nm(p)+(catBy(p.cat)?.n||p.cat||'')+(catBy(p.cat)?.n2||'')+p.cond).toLowerCase().includes(q)),{})};
 function catPage(s){const c=catBy(s);if(!c)return R['404']();return listPage('c:'+s,[['Catégories','categories'],[c.n+' '+c.n2]],c.n+' '+c.n2,c.n,'Sélection de '+c.sub.slice(0,3).join(', ').toLowerCase()+' et plus.',()=>PRODUCTS.filter(p=>p.cat===s),{cats:false},`<div class="chips" style="margin-bottom:18px">${c.sub.map(x=>`<span class="chip">${x}</span>`).join('')}</div>`)}
 /* product */
 function prodPage(id){const p=P(id);if(!p)return R['404']();
@@ -1043,8 +1043,12 @@ async function syncApiData(){
   apiRequest('/collections/sales')
  ]);
  const role=S.user?.role;
- const typedCollections=role==='admin'?['ledger','deliveries','verifications','campaigns']:role==='vendor'?['deliveries','campaigns']:['deliveries','verifications'];
- const typed=await Promise.all(typedCollections.map(name=>apiRequest('/collections/'+name)));
+ const typedCollections=role==='admin'?['ledger','deliveries','verifications','campaigns']:role==='vendeur'?['deliveries','campaigns']:['deliveries','verifications'];
+ const [typed,payouts]=await Promise.all([
+  Promise.all(typedCollections.map(name=>apiRequest('/collections/'+name))),
+  role==='admin'||role==='vendeur'?apiRequest('/collections/payouts'):Promise.resolve(null)
+ ]);
+ if(payouts){DATA.payouts=payouts;S.local.payouts=payouts}
  const[orders,shops,products,reviews,sales]=basic;
  DATA.shops=shops;DATA.products=products;DATA.reviews=reviews;
  DATA.sales=sales.length?sales:orders.flatMap(order=>order.data?.sales||[]);
@@ -1067,8 +1071,9 @@ async function syncApiData(){
   }
   await syncApiData();
  }catch(error){
-  clearTokens();S.user=null;UID=null;save();
-  console.error('Session Oodo invalide:',error);
+  // Seule une authentification refusée (401) ferme la session ; une autre erreur ne doit pas déconnecter.
+  if(error.status===401){clearTokens();S.user=null;UID=null;save()}
+  console.error('Synchronisation Oodo impossible:',error);
  }
 })();
 async function saleAct(id,act){

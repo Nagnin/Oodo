@@ -251,3 +251,33 @@ test('campagne : un vendeur ne peut pas annuler la campagne d\'un autre', { skip
   assert.equal(r.status, 403, JSON.stringify(r.body));
   assert.equal((await db.pool.query(`SELECT status FROM campaigns WHERE id='C-1'`)).rows[0].status, 'awaiting_payment');
 });
+
+test('administrateur : toutes les collections typées se lisent sans erreur (ledger, deliveries, verifications, campaigns)', { skip }, async () => {
+  const admin = await signUp('admin');
+  for (const name of ['sales', 'ledger', 'deliveries', 'verifications', 'campaigns', 'payouts']) {
+    const r = await http('GET', `/api/collections/${name}`, { token: admin.token });
+    assert.equal(r.status, 200, `${name}: ${JSON.stringify(r.body)}`);
+    assert.ok(Array.isArray(r.body), name);
+  }
+});
+
+test('vendeur : les retraits de sa boutique sont relisibles côté serveur, jamais ceux des autres', { skip }, async () => {
+  const a = await vendorWithShop();
+  const b = await vendorWithShop();
+  await creditVendor(a.shopId, 20000);
+  await http('PUT', '/api/collections/payouts/WD-read', { token: a.token, body: { id: 'WD-read', vendor: a.shopId, amount: 5000, op: 'Wave' } });
+  const mine = await http('GET', '/api/collections/payouts', { token: a.token });
+  assert.deepEqual(mine.body.map(p => p.id), ['WD-read']);
+  const other = await http('GET', '/api/collections/payouts', { token: b.token });
+  assert.deepEqual(other.body, []);
+});
+
+test('image produit : 2 Mo encodés acceptés, au-delà du plafond réponse 413 claire (pas de 500)', { skip }, async () => {
+  const a = await vendorWithShop();
+  const put = size => http('PUT', `/api/collections/products/${a.productId}`, { token: a.token,
+    body: { id: a.productId, v: a.shopId, name: 'Sac', price: 5000, img: 'data:image/png;base64,' + 'A'.repeat(size) } });
+  assert.equal((await put(2_700_000)).status, 200);
+  const huge = await put(4_000_000);
+  assert.equal(huge.status, 413, JSON.stringify(huge.body).slice(0, 200));
+  assert.match(huge.body.error, /volumineuses/);
+});
