@@ -26,7 +26,7 @@ du dépôt GitHub, ou contactez directement le propriétaire du dépôt.
 - Les jetons sont conservés dans `localStorage` côté navigateur (lisibles par un script injecté).
 - Un produit créé sans boutique reste modifiable par tout vendeur (héritage de l'ancien comportement).
 - Le journal d'audit n'a pas de politique de rétention : prévoir une purge ou un archivage.
-- Pas d'authentification à deux facteurs. La réinitialisation du mot de passe passe par le support : l'administrateur génère un code à usage unique après avoir vérifié l'identité de la personne (aucun SMS n'est envoyé). Une réinitialisation automatique par SMS demanderait un fournisseur SMS.
+- Pas d'authentification à deux facteurs. Mot de passe oublié : si un fournisseur SMS est configuré (`SMS_PROVIDER`), la personne reçoit un code à usage unique par SMS (réponse identique que le numéro existe ou non, un SMS par minute et 5 par heure et par compte, comptes administrateurs exclus). Sinon, ou en secours, un administrateur génère le code après avoir vérifié l'identité de la personne. Limite connue : le SMS ne vaut que la sécurité du numéro (échange de SIM) ; sans second facteur, c'est le compromis habituel d'une marketplace.
 - Le frontend n'a pas de tests automatisés dans un navigateur.
 
 ## Secrets

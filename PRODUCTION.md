@@ -30,6 +30,8 @@ TRUST_PROXY_HOPS=2
 | `JWT_ACCESS_EXPIRES_IN` | durée du jeton d'accès | 15m |
 | `REFRESH_TOKEN_TTL_DAYS`, `SESSION_MAX_DAYS`, `REFRESH_GRACE_SECONDS` | durée des sessions | 7, 30, 10 |
 | `PASSWORD_RESET_TTL_MINUTES` | validité d'un code de réinitialisation | 30 |
+| `SMS_PROVIDER` | `twilio` (ou `console` en développement) ; vide = pas de SMS | – |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM` | identifiants Twilio (requis si `SMS_PROVIDER=twilio`) | – |
 | `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS` | pool PostgreSQL | 20, 5000, 30000, 30000 |
 | `*_API_KEY`, `*_WEBHOOK_SECRET` | fournisseurs de paiement (voir `backend/.env.example`) | vide |
 
@@ -66,6 +68,18 @@ gunzip -c oodo-AAAA-MM-JJ.sql.gz | docker compose exec -T postgres psql -U oodo 
 
 ## 5 bis. Mot de passe oublié
 Un utilisateur qui a perdu son mot de passe contacte le support. Un administrateur vérifie son identité, ouvre **Administration → Comptes**, saisit le numéro et génère un code, qu'il communique à la personne. Celle-ci l'entre sur la page « Mot de passe oublié ? ». Le code n'est affiché qu'une fois.
+
+### Réinitialisation par SMS (optionnelle)
+Sans configuration, seul le mode « code donné par un administrateur » existe. Pour activer l'envoi automatique, ajouter au `.env` :
+
+```
+SMS_PROVIDER=twilio
+TWILIO_ACCOUNT_SID=AC...
+TWILIO_AUTH_TOKEN=...
+TWILIO_FROM=+1555...      # numéro Twilio ou identifiant d'expéditeur
+```
+
+Le bouton « Recevoir le code par SMS » apparaît alors sur la page « Mot de passe oublié ? ». Vérifier chez le fournisseur que l'envoi vers la Côte d'Ivoire (+225) est autorisé et quel expéditeur y est accepté. `SMS_PROVIDER=console` (développement seulement, refusé en production) affiche les SMS dans les logs du serveur. Réglages : `SMS_RESET_COOLDOWN_SECONDS` (60), `SMS_RESET_MAX_PER_HOUR` (5). Surveillez la facture SMS : chaque demande valide en envoie un.
 
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
