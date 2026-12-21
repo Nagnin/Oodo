@@ -52,7 +52,8 @@ app.use(helmet({
     directives: {
       defaultSrc: ["'self'"],
       scriptSrc: ["'self'", "'unsafe-inline'"],
-      styleSrc: ["'self'", "'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
       imgSrc: ["'self'", 'data:', 'https:'],
       connectSrc: ["'self'"],
       objectSrc: ["'none'"],
@@ -67,7 +68,7 @@ app.use(cors({
   credentials: true,
 }));
 app.use(express.json({
-  limit: '1mb',
+  limit: '3mb', // images produit : 2 Mo max côté frontend, ~2,7 Mo une fois encodées en base64
   verify(req, _res, buffer) {
     req.rawBody = Buffer.from(buffer);
   },
@@ -759,8 +760,10 @@ app.get('/api/collections/:collection', async (req, res) => {
       }
       return res.status(403).json({ error: 'Accès non autorisé' });
     }
+    // `collection` est limitée à la liste blanche ci-dessus ; le grand livre vit dans `ledger_entries`.
+    const table = collection === 'ledger' ? 'ledger_entries' : collection;
     const result = await pool.query(
-      `SELECT * FROM ${collection} ORDER BY ${collection === 'ledger' ? 'occurred_at' : 'created_at'} DESC`
+      `SELECT * FROM ${table} ORDER BY ${collection === 'ledger' ? 'occurred_at' : 'created_at'} DESC`
     );
     return res.json(result.rows.map(row => collection === 'sales' ? saleToDoc(row) : typedDoc(collection, row)));
   }
@@ -1805,6 +1808,8 @@ app.use((req, res) => {
 
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
+  if (error.type === 'entity.too.large') return res.status(413).json({ error: 'Données trop volumineuses (image : 2 Mo maximum)' });
+  if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'JSON invalide' });
   if (error.message === 'Origine CORS non autorisée') return res.status(403).json({ error: 'Erreur interne du serveur' });
   const errorId = logError(`${req.method} ${req.path}`, error);
   res.status(500).json({ error: 'Erreur interne du serveur', errorId });
