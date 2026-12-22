@@ -11,6 +11,7 @@ COPY domain ./domain
 COPY payments ./payments
 COPY sms ./sms
 COPY storage ./storage
+COPY monitoring ./monitoring
 COPY db ./db
 COPY scripts ./scripts
 

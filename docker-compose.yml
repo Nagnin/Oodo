@@ -108,6 +108,33 @@ services:
       retries: 1
       start_period: 5m
 
+  # Surveillance : vérifie l'API, la base, le site, les sauvegardes et le disque ; alerte par webhook et/ou SMS (voir PRODUCTION.md).
+  monitor:
+    build:
+      context: ./backend
+    command: ["node", "scripts/monitor.js"]
+    environment:
+      MONITOR_APP_URL: http://app:4173
+      MONITOR_SITE_URL: http://frontend
+      MONITOR_BACKUP_DIR: /backups
+      MONITOR_DISK_PATHS: /data/uploads
+      MONITOR_INTERVAL_SECONDS: ${MONITOR_INTERVAL_SECONDS:-60}
+      MONITOR_DISK_MAX_PERCENT: ${MONITOR_DISK_MAX_PERCENT:-85}
+      MONITOR_BACKUP_MAX_HOURS: ${MONITOR_BACKUP_MAX_HOURS:-50}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_SMS_TO: ${ALERT_SMS_TO:-}
+      SMS_PROVIDER: ${SMS_PROVIDER:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM: ${TWILIO_FROM:-}
+    volumes:
+      - ${BACKUP_PATH:-oodo-backups}:/backups:ro
+      - oodo-uploads:/data/uploads:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+
   frontend:
     build:
       context: ./frontend
