@@ -50,3 +50,40 @@ jobs:
           done
           docker logs oodo-smoke
           exit 1
+
+  # Démarre toute la pile Docker (base, migrations, rôle limité, application, site, sauvegardes) et la parcourt de bout en bout.
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fichier .env de test
+        run: |
+          cat > .env <<EOF
+          POSTGRES_PASSWORD=$(openssl rand -hex 16)
+          APP_DB_PASSWORD=$(openssl rand -hex 16)
+          JWT_SECRET=$(openssl rand -hex 32)
+          NODE_ENV=development
+          PORT=8080
+          EOF
+      - name: Démarrage de la pile
+        run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Le site répond et l'API aussi
+        run: |
+          curl -fsS http://127.0.0.1:8080/ | grep -qi "<title"
+          curl -fsS http://127.0.0.1:8080/api/health
+      - name: Inscription et connexion via nginx
+        run: |
+          curl -fsS -X POST http://127.0.0.1:8080/api/auth/register -H 'content-type: application/json' \
+            -d '{"name":"Awa","phone":"+2250700000001","password":"motdepasse1","role":"buyer"}' > /dev/null
+          curl -fsS -X POST http://127.0.0.1:8080/api/auth/login -H 'content-type: application/json' \
+            -d '{"phone":"+2250700000001","password":"motdepasse1"}' | grep -Eq '"(token|accessToken)"'
+      - name: Sauvegarde, vérification et restauration (shell Alpine réel)
+        run: |
+          docker compose exec -T backup sh /scripts/backup.sh
+          docker compose exec -T backup sh /scripts/verify.sh
+          docker compose exec -T backup sh /scripts/healthcheck.sh
+          latest=$(docker compose exec -T backup sh -c 'ls -d /backups/oodo-* | sort | tail -n 1')
+          docker compose exec -T backup sh /scripts/restore.sh "$latest" --yes
+      - name: Journaux en cas d'échec
+        if: failure()
+        run: docker compose logs --tail 80
