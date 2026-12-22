@@ -76,6 +76,38 @@ services:
       timeout: 5s
       retries: 12
 
+  # Sauvegardes automatiques : base + images, rotation, restauration d'essai périodique (voir PRODUCTION.md).
+  backup:
+    image: postgres:16-alpine
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-oodo}
+      PGUSER: ${POSTGRES_USER:-oodo}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      UPLOAD_DIR: /data/uploads
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      VERIFY_EVERY_N_BACKUPS: ${VERIFY_EVERY_N_BACKUPS:-7}
+    command: ["sh", "/scripts/run.sh"]
+    volumes:
+      - ./deploy/backup:/scripts:ro
+      # BACKUP_PATH=/chemin/sur/le/serveur pour écrire hors de Docker (recommandé) ; sinon volume Docker « oodo-backups ».
+      - ${BACKUP_PATH:-oodo-backups}:/backups
+      - oodo-uploads:/data/uploads:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "/scripts/healthcheck.sh"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 5m
+
   frontend:
     build:
       context: ./frontend
@@ -89,3 +121,4 @@ services:
 volumes:
   oodo-postgres:
   oodo-uploads:
+  oodo-backups:
