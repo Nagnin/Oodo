@@ -12,6 +12,7 @@ COPY payments ./payments
 COPY sms ./sms
 COPY storage ./storage
 COPY monitoring ./monitoring
+COPY notifications ./notifications
 COPY db ./db
 COPY scripts ./scripts
 
