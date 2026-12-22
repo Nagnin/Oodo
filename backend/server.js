@@ -8,6 +8,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { createSmsProvider, toInternational } from './sms/index.js';
+import { UPLOAD_DIR, IMAGE_FIELDS, ImageError, MIME_BY_EXT, externalizeImages } from './storage/images.js';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -658,6 +659,13 @@ async function vendorAvailableBalance(db, shopId) {
 async function saveOwnedDoc(req, collection, id, doc) {
   const isAdmin = req.user.role === 'admin';
   const action = { shops: 'shop.write', products: 'product.write', payouts: isAdmin ? 'payout.review' : 'payout.request' }[collection];
+  // Les images sont écrites sur disque avant la transaction : la base ne garde que leur URL.
+  try {
+    doc = await externalizeImages(doc, IMAGE_FIELDS[collection]);
+  } catch (error) {
+    if (error instanceof ImageError) return { status: 400, body: { error: error.message }, action, outcome: 'denied' };
+    throw error;
+  }
   const client = await pool.connect();
   const fail = async (status, error) => {
     await client.query('ROLLBACK').catch(() => {});
@@ -1964,6 +1972,16 @@ app.put('/api/carts/me', authRequired, async (req, res) => {
   res.json({ items: req.body.items });
 });
 
+// Images téléversées : noms = empreinte du contenu, donc cache longue durée sans risque.
+app.use('/uploads', express.static(UPLOAD_DIR, {
+  index: false, dotfiles: 'ignore', immutable: true, maxAge: '365d', fallthrough: false,
+  setHeaders(res, file) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', MIME_BY_EXT[path.extname(file).slice(1)] || 'application/octet-stream');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  },
+}));
+
 app.use(express.static(frontendRoot));
 
 app.use((req, res) => {
@@ -1978,6 +1996,7 @@ app.use((req, res) => {
 
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
+  if (error.status === 404) return res.status(404).json({ error: 'Introuvable' });
   if (error.type === 'entity.too.large') return res.status(413).json({ error: 'Données trop volumineuses (image : 2 Mo maximum)' });
   if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'JSON invalide' });
   if (error.message === 'Origine CORS non autorisée') return res.status(403).json({ error: 'Erreur interne du serveur' });

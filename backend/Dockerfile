@@ -10,8 +10,13 @@ COPY auth ./auth
 COPY domain ./domain
 COPY payments ./payments
 COPY sms ./sms
+COPY storage ./storage
 COPY db ./db
 COPY scripts ./scripts
+
+ENV UPLOAD_DIR=/data/uploads
+RUN mkdir -p /data/uploads
+VOLUME ["/data/uploads"]
 
 EXPOSE 4173
 
