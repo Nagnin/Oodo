@@ -11,7 +11,18 @@ import { testDatabaseUrl } from '../test-support/db.js';
 // Les scripts de sauvegarde sont du shell : on les exécute pour de vrai contre une base jetable.
 const tools = ['pg_dump', 'pg_restore', 'createdb', 'dropdb', 'psql'];
 const hasTools = tools.every(t => spawnSync('sh', ['-c', `command -v ${t}`]).status === 0);
-const skip = !testDatabaseUrl ? 'TEST_DATABASE_URL non défini (PostgreSQL requis)' : (!hasTools ? 'outils PostgreSQL client absents' : false);
+// pg_dump plus récent que le serveur produit un fichier que ce serveur ne sait pas relire : en production le service
+// `backup` utilise la même version que la base (postgres:16-alpine), ce que vérifie le job CI « compose ».
+const major = text => Number(/(\d+)(?:\.\d+)*/.exec(String(text ?? ''))?.[1]);
+const versionsMatch = () => {
+  const client = spawnSync('pg_dump', ['--version'], { encoding: 'utf8' }).stdout;
+  const u = new URL(testDatabaseUrl);
+  const server = spawnSync('psql', ['-At', '-c', 'SHOW server_version_num', testDatabaseUrl], { encoding: 'utf8', env: { PATH: process.env.PATH, PGPASSWORD: decodeURIComponent(u.password) } }).stdout.trim();
+  return major(client.replace('pg_dump (PostgreSQL)', '')) === Math.floor(Number(server) / 10000);
+};
+const skip = !testDatabaseUrl ? 'TEST_DATABASE_URL non défini (PostgreSQL requis)'
+  : !hasTools ? 'outils PostgreSQL client absents'
+  : !versionsMatch() ? 'version de pg_dump différente de celle du serveur (couvert par le job CI compose)' : false;
 const scripts = new URL('../../deploy/backup/', import.meta.url).pathname;
 const suffix = randomBytes(4).toString('hex');
 const source = `oodo_bk_src_${suffix}`;
