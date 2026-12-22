@@ -104,7 +104,7 @@ test('rotation : les sauvegardes plus vieilles que BACKUP_KEEP_DAYS disparaissen
   assert.equal(run('backup.sh', [], source).status, 0);
   await assert.rejects(fs.stat(old));
   await fs.stat(unrelated);
-  assert.ok((await fs.readdir(backupDir)).filter(n => n.startsWith('oodo-2026') || /^oodo-\d{8}-\d{6}$/.test(n)).length >= 2, 'les récentes restent');
+  assert.ok((await fs.readdir(backupDir)).filter(n => /^oodo-\d{8}-\d{6}(-\d+)?$/.test(n)).length >= 2, 'les récentes restent');
 });
 
 test('contrôle de santé : sain après une sauvegarde, malsain si elle est trop ancienne', { skip }, async () => {
@@ -114,4 +114,18 @@ test('contrôle de santé : sain après une sauvegarde, malsain si elle est trop
   const past = new Date(Date.now() - 3 * 86400 * 1000);
   await fs.utimes(marker, past, past);
   assert.notEqual(check(), 0);
+});
+
+test('deux sauvegardes dans la même seconde ne s\'écrasent pas et ne s\'imbriquent pas', { skip }, async () => {
+  const stamp = '20990101-000000';
+  // On force le même horodatage via un `date` factice placé en tête du PATH.
+  const bin = path.join(work, 'bin'); await fs.mkdir(bin, { recursive: true });
+  const realDate = spawnSync('sh', ['-c', 'command -v date'], { encoding: 'utf8' }).stdout.trim();
+  await fs.writeFile(path.join(bin, 'date'), `#!/bin/sh\ncase "$*" in *%Y%m%d-%H%M%S*) echo ${stamp};; *) exec ${realDate} "$@";; esac\n`, { mode: 0o755 });
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  assert.equal(run('backup.sh', [], source, env).status, 0);
+  assert.equal(run('backup.sh', [], source, env).status, 0);
+  const names = (await fs.readdir(backupDir)).filter(n => n.startsWith(`oodo-${stamp}`)).sort();
+  assert.deepEqual(names, [`oodo-${stamp}`, `oodo-${stamp}-2`]);
+  for (const n of names) assert.deepEqual((await fs.readdir(path.join(backupDir, n))).sort(), ['SHA256SUMS', 'db.dump', 'uploads.tar.gz']);
 });

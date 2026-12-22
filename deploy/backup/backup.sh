@@ -21,9 +21,12 @@ if [ -d "$UPLOAD_DIR" ]; then
 fi
 (cd "$work" && sha256sum db.dump $( [ -f uploads.tar.gz ] && echo uploads.tar.gz ) > SHA256SUMS)
 
-mv "$work" "$BACKUP_DIR/oodo-$stamp"
+# Deux sauvegardes dans la même seconde (automatique + manuelle) ne doivent ni s'écraser ni s'imbriquer.
+final="$BACKUP_DIR/oodo-$stamp"; n=1
+while [ -e "$final" ]; do n=$((n + 1)); final="$BACKUP_DIR/oodo-$stamp-$n"; done
+mv "$work" "$final"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$BACKUP_DIR/LAST_SUCCESS"
-echo "Sauvegarde oodo-$stamp : base $(du -k "$BACKUP_DIR/oodo-$stamp/db.dump" | cut -f1) Ko, images $( [ -f "$BACKUP_DIR/oodo-$stamp/uploads.tar.gz" ] && du -k "$BACKUP_DIR/oodo-$stamp/uploads.tar.gz" | cut -f1 || echo 0 ) Ko"
+echo "Sauvegarde $(basename "$final") : base $(du -k "$final/db.dump" | cut -f1) Ko, images $( [ -f "$final/uploads.tar.gz" ] && du -k "$final/uploads.tar.gz" | cut -f1 || echo 0 ) Ko"
 
 # Rotation : suppression des sauvegardes plus anciennes que KEEP_DAYS (uniquement les dossiers oodo-*).
 find "$BACKUP_DIR" -maxdepth 1 -type d -name 'oodo-*' -mtime +"$KEEP_DAYS" -exec rm -rf {} + 2>/dev/null || true
