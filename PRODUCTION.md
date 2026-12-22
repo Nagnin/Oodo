@@ -152,6 +152,15 @@ Les pages **Conditions d'utilisation** (`#cgu`), **Confidentialité** (`#confide
 
 À l'inscription, la case « J'accepte les conditions… » est obligatoire ; le serveur refuse l'inscription sinon (`REQUIRE_TERMS_ACCEPTANCE`, vrai par défaut) et enregistre la date et la version acceptées (`users.terms_accepted_at`, `users.terms_version`). Quand vous modifiez sensiblement les textes, mettez à jour `LEGAL.version` / `LEGAL.updated` et `TERMS_VERSION` (même date) : les nouvelles inscriptions enregistreront la nouvelle version. Les comptes créés avant cette fonction n'ont pas de preuve enregistrée.
 
+## 5 septies. Alertes de commande aux vendeurs
+
+Quand une commande est confirmée (paiement à la livraison dès la création, paiement en ligne dès la confirmation du paiement), le vendeur reçoit un message : numéro de commande, nombre d'articles, total. Jamais le nom, le téléphone ou l'adresse de l'acheteur.
+
+- Canal : WhatsApp (modèle `oodo_nouvelle_commande`, 3 paramètres : numéro, articles, total) s'il est configuré, sinon SMS ; si WhatsApp est refusé, bascule immédiate sur le SMS. Sans aucun des deux, rien n'est envoyé (les commandes ne sont pas affectées).
+- Fiabilité : les alertes passent par une file en base (`notification_outbox`). Une panne du fournisseur n'empêche jamais la commande ; 5 tentatives espacées (1, 4, 9, 16 minutes), puis abandon visible dans l'admin « Erreurs ». Une seule alerte par vente (pas de doublon si le webhook de paiement est rejoué).
+- Le vendeur peut couper les alertes dans Paramètres.
+- `OUTBOX_INTERVAL_MS` (défaut 15000) règle la fréquence du traitement de la file.
+
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
 - [ ] Objet `LEGAL` rempli (raison sociale, adresse, RCCM, NIF, e-mail) et pages légales relues par un juriste ; déclaration éventuelle auprès de l'ARTCI vérifiée

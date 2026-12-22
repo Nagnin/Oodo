@@ -9,6 +9,7 @@ import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { createSmsProvider, toInternational } from './sms/index.js';
 import { createWhatsappProvider } from './sms/whatsapp.js';
+import { enqueueVendorOrderNotice, processOutbox } from './notifications/outbox.js';
 import { UPLOAD_DIR, IMAGE_FIELDS, ImageError, MIME_BY_EXT, externalizeImages } from './storage/images.js';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
@@ -102,6 +103,8 @@ const REQUIRE_TERMS = process.env.REQUIRE_TERMS_ACCEPTANCE !== 'false';
 const TERMS_VERSION = process.env.TERMS_VERSION || '2026-12-22';
 const smsProvider = createSmsProvider(); // null = pas de SMS
 const whatsappProvider = createWhatsappProvider(); // null = pas de WhatsApp ; sans aucun des deux : réinitialisation par un administrateur uniquement
+// Alertes de nouvelle commande aux vendeurs : actives dès qu'un canal d'envoi (SMS ou WhatsApp) est configuré.
+const notificationsEnabled = Boolean(smsProvider || whatsappProvider);
 const SMS_COOLDOWN_SECONDS = intEnv('SMS_RESET_COOLDOWN_SECONDS', 60);
 const SMS_MAX_PER_HOUR = intEnv('SMS_RESET_MAX_PER_HOUR', 5);
 
@@ -223,10 +226,17 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
   }
 });
 
+// Le vendeur active ou coupe les alertes de nouvelle commande.
+app.put('/api/auth/notifications', authRequired, async (req, res) => {
+  if (typeof req.body?.orders !== 'boolean') return res.status(400).json({ error: 'Valeur « orders » (vrai ou faux) requise' });
+  await pool.query('UPDATE users SET notify_orders=$2 WHERE id=$1', [req.user.sub, req.body.orders]);
+  res.json({ orders: req.body.orders, available: notificationsEnabled });
+});
+
 app.get('/api/auth/me', authRequired, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const result = await pool.query(
-    'SELECT id, name, phone, role, created_at FROM users WHERE id=$1',
+    'SELECT id, name, phone, role, created_at, notify_orders AS "notifyOrders" FROM users WHERE id=$1',
     [req.user.sub]
   );
   if (!result.rows[0]) return res.status(401).json({ error: 'Compte introuvable' });
@@ -1356,6 +1366,12 @@ app.post('/api/orders', authRequired, async (req, res) => {
       const quantities = aggregateQuantities(sale.items.map(item => ({ id: item.id, quantity: item.q })));
       await reserveForSale(client, sale.id, quantities, { expiresAt: reservationExpiresAt, actor: req.user.sub });
     }
+    // Livraison à la livraison : la commande est déjà à préparer, on prévient les vendeurs. (Paiement en ligne : à la confirmation du paiement.)
+    if (cashOnDelivery) {
+      for (const sale of sales) {
+        await enqueueVendorOrderNotice(client, { vendorId: sale.vendor, saleId: sale.id, orderId: sale.orderId, itemCount: sale.items.reduce((n, item) => n + Number(item.q || 0), 0), total: sale.sub }, { enabled: notificationsEnabled });
+      }
+    }
     for (const ver of verifications) {
       await client.query(
         `INSERT INTO verifications
@@ -1568,6 +1584,10 @@ app.post('/api/payments/:provider/webhook', async (req, res) => {
         [`payment-${attempt.id}-${sale.id}`, sale.id, sale.order_id, sale.vendor_id, sale.category,
          `payment:${attempt.id}`, sale.total, JSON.stringify({ provider: providerId, reference })]
       );
+    }
+    for (const sale of confirmed) {
+      const items = Array.isArray(sale.items) ? sale.items : [];
+      await enqueueVendorOrderNotice(client, { vendorId: sale.vendor_id, saleId: sale.id, orderId: sale.order_id, itemCount: items.reduce((n, item) => n + Number(item.q || 0), 0), total: sale.subtotal }, { enabled: notificationsEnabled });
     }
     // Stock repris par une autre commande avant le paiement : pas de survente, remboursement à effectuer.
     for (const sale of conflicts) {
@@ -2085,6 +2105,11 @@ app.listen(port, '0.0.0.0', () => {
     const purgeSessions = () => purgeExpiredSessions(pool).catch(error => console.error('Session purge failed:', error));
     purgeSessions();
     setInterval(purgeSessions, 6 * 60 * 60 * 1000).unref();
+    if (notificationsEnabled) {
+      const sendOutbox = () => processOutbox(pool, { sms: smsProvider, whatsapp: whatsappProvider }, { log: message => logError('Notifications', new Error(message)) }).catch(error => console.error('Outbox:', error.message));
+      sendOutbox();
+      setInterval(sendOutbox, Number(process.env.OUTBOX_INTERVAL_MS) > 0 ? Number(process.env.OUTBOX_INTERVAL_MS) : 15000).unref();
+    }
     const purgeErrors = () => pool.query(`DELETE FROM error_events WHERE created_at < NOW() - INTERVAL '30 days'`).catch(() => {});
     purgeErrors();
     setInterval(purgeErrors, 6 * 60 * 60 * 1000).unref();
