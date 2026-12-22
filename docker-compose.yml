@@ -112,6 +112,25 @@ services:
       retries: 1
       start_period: 5m
 
+  # Copie hors serveur des sauvegardes (optionnel) : docker compose --profile offsite up -d (voir PRODUCTION.md).
+  offsite:
+    image: rclone/rclone:1.68
+    profiles: ["offsite"]
+    entrypoint: ["sh", "/scripts/offsite.sh"]
+    environment:
+      OFFSITE_DEST: ${OFFSITE_DEST:-}
+      OFFSITE_KEEP_DAYS: ${OFFSITE_KEEP_DAYS:-60}
+      OFFSITE_INTERVAL_HOURS: ${OFFSITE_INTERVAL_HOURS:-24}
+      RCLONE_CONFIG_OFFSITE_TYPE: ${RCLONE_CONFIG_OFFSITE_TYPE:-s3}
+      RCLONE_CONFIG_OFFSITE_PROVIDER: ${RCLONE_CONFIG_OFFSITE_PROVIDER:-Other}
+      RCLONE_CONFIG_OFFSITE_ENDPOINT: ${RCLONE_CONFIG_OFFSITE_ENDPOINT:-}
+      RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID: ${RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID:-}
+      RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY: ${RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY:-}
+    volumes:
+      - ./deploy/backup:/scripts:ro
+      - ${BACKUP_PATH:-oodo-backups}:/backups
+    restart: unless-stopped
+
   # Surveillance : vérifie l'API, la base, le site, les sauvegardes et le disque ; alerte par webhook et/ou SMS (voir PRODUCTION.md).
   monitor:
     build:

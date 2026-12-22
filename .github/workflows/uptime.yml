@@ -1,0 +1,28 @@
+name: uptime
+# Surveillance EXTERNE du site (indépendante du serveur) : GitHub vous écrit si le site ne répond plus.
+# Activation : Settings → Secrets and variables → Actions → Variables → SITE_URL = https://votre-domaine
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Le site et la base répondent
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          if [ -z "$SITE_URL" ]; then echo "SITE_URL non défini : surveillance inactive."; exit 0; fi
+          base="${SITE_URL%/}"
+          for url in "$base/" "$base/api/health/ready"; do
+            ok=0
+            for i in 1 2 3; do
+              code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$url" || echo 000)
+              [ "$code" = "200" ] && ok=1 && break
+              sleep 10
+            done
+            if [ "$ok" != "1" ]; then echo "::error::$url répond $code (3 essais)"; exit 1; fi
+            echo "OK $url"
+          done

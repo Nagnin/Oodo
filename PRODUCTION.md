@@ -103,6 +103,8 @@ WHATSAPP_PHONE_NUMBER_ID=1234567890
 ```
 WhatsApp facture les conversations selon leur catégorie et le pays : vérifiez la grille tarifaire de Meta pour la Côte d'Ivoire avant d'ouvrir. Un message refusé (modèle non approuvé, jeton expiré) apparaît dans **Administration → Erreurs**.
 
+**Surveillance externe (gratuite, incluse).** Le moniteur du compose tourne sur le même serveur : il ne voit rien si le serveur tombe. Le workflow GitHub `uptime` (toutes les 10 minutes) interroge le site depuis l'extérieur. Pour l'activer : dépôt GitHub → Settings → Secrets and variables → Actions → onglet Variables → `SITE_URL` = `https://votre-domaine`. Si le site ou `/api/health/ready` ne répond pas 3 fois de suite, l'exécution échoue et GitHub vous écrit. Limites : GitHub peut retarder les exécutions planifiées de plusieurs minutes et les désactive après 60 jours sans activité dans le dépôt ; pour une alerte plus rapide, doublez avec UptimeRobot ou Better Stack (gratuits, 5 min, SMS/appel) sur la même adresse.
+
 ## 5 ter. Images des produits
 Les photos ne sont plus stockées dans la base : elles sont vérifiées (contenu réel JPG/PNG/WebP/GIF, 2 Mo maximum, SVG refusé), écrites dans le volume `oodo-uploads` sous le nom de leur empreinte SHA-256, et la base ne garde que l'URL `/uploads/…`. Les images déjà en base sont déplacées automatiquement par le service `migrate` (`npm run images:migrate`, relançable sans risque).
 
@@ -113,7 +115,11 @@ Le service `backup` (inclus dans `docker-compose.yml`) sauvegarde au démarrage 
 
 **Où sont les sauvegardes** : par défaut dans le volume Docker `oodo-backups`. Pour les écrire sur un dossier du serveur, mettre `BACKUP_PATH=/srv/oodo-backups` dans `.env`.
 
-**Important : une sauvegarde sur le même serveur ne protège pas d'une perte du serveur.** Copiez régulièrement le dossier ailleurs (autre machine, stockage objet), par exemple avec `rsync` ou `rclone` lancé par `cron` depuis `BACKUP_PATH`.
+**Important : une sauvegarde sur le même serveur ne protège pas d'une perte du serveur.** Activez la copie hors serveur incluse (service `offsite`, basé sur rclone, désactivé par défaut) :
+1. Créez un stockage compatible S3 (Backblaze B2, Cloudflare R2, Scaleway, AWS…) et une clé d'accès limitée à ce seul bucket.
+2. Dans `.env` : `OFFSITE_DEST=offsite:NOM-DU-BUCKET/oodo`, `RCLONE_CONFIG_OFFSITE_ENDPOINT=https://…` (l'adresse S3 du fournisseur), `RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID=…`, `RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY=…` (facultatifs : `OFFSITE_KEEP_DAYS=60`, `OFFSITE_INTERVAL_HOURS=24`). Pour un autre type de stockage (SFTP, Drive…), changez `RCLONE_CONFIG_OFFSITE_TYPE` et ajoutez les variables rclone correspondantes.
+3. `docker compose --profile offsite up -d offsite`, puis `docker compose logs offsite` doit afficher « Copie hors serveur réussie ».
+La copie n'efface jamais le distant d'après le local : seul ce qui a plus de `OFFSITE_KEEP_DAYS` jours est purgé. Les sauvegardes contiennent des données clients : gardez le bucket privé. Testez une restauration depuis la copie distante au moins une fois.
 
 Sauvegarde manuelle immédiate :
 ```
