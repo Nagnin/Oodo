@@ -30,6 +30,7 @@ TRUST_PROXY_HOPS=2
 | `JWT_ACCESS_EXPIRES_IN` | durée du jeton d'accès | 15m |
 | `REFRESH_TOKEN_TTL_DAYS`, `SESSION_MAX_DAYS`, `REFRESH_GRACE_SECONDS` | durée des sessions | 7, 30, 10 |
 | `PASSWORD_RESET_TTL_MINUTES` | validité d'un code de réinitialisation | 30 |
+| `UPLOAD_DIR` | dossier des images téléversées (volume Docker `oodo-uploads`, monté sur `/data/uploads`) | `/data/uploads` en Docker |
 | `SMS_PROVIDER` | `twilio` (ou `console` en développement) ; vide = pas de SMS | – |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM` | identifiants Twilio (requis si `SMS_PROVIDER=twilio`) | – |
 | `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS` | pool PostgreSQL | 20, 5000, 30000, 30000 |
@@ -81,8 +82,14 @@ TWILIO_FROM=+1555...      # numéro Twilio ou identifiant d'expéditeur
 
 Le bouton « Recevoir le code par SMS » apparaît alors sur la page « Mot de passe oublié ? ». Vérifier chez le fournisseur que l'envoi vers la Côte d'Ivoire (+225) est autorisé et quel expéditeur y est accepté. `SMS_PROVIDER=console` (développement seulement, refusé en production) affiche les SMS dans les logs du serveur. Réglages : `SMS_RESET_COOLDOWN_SECONDS` (60), `SMS_RESET_MAX_PER_HOUR` (5). Surveillez la facture SMS : chaque demande valide en envoie un.
 
+## 5 ter. Images des produits
+Les photos ne sont plus stockées dans la base : elles sont vérifiées (contenu réel JPG/PNG/WebP/GIF, 2 Mo maximum, SVG refusé), écrites dans le volume `oodo-uploads` sous le nom de leur empreinte SHA-256, et la base ne garde que l'URL `/uploads/…`. Les images déjà en base sont déplacées automatiquement par le service `migrate` (`npm run images:migrate`, relançable sans risque).
+
+**Le volume `oodo-uploads` doit être sauvegardé avec la base** (une sauvegarde de la base seule perd les photos). Pour une montée en charge ou plusieurs serveurs, remplacer ce volume par un stockage objet (S3 ou équivalent) : tout passe par `backend/storage/images.js`.
+
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
+- [ ] Volume `oodo-uploads` inclus dans les sauvegardes
 - [ ] `JWT_SECRET`, `POSTGRES_PASSWORD` et `APP_DB_PASSWORD` forts et différents, `.env` hors dépôt
 - [ ] `TRUST_PROXY_HOPS` réglé selon votre chaîne de proxys
 - [ ] Sauvegarde automatique + restauration testée

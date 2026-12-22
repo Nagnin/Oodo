@@ -25,3 +25,6 @@ coverage/
 # IDE
 .vscode/
 .idea/
+
+# Images téléversées en développement
+backend/uploads/

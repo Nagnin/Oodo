@@ -274,10 +274,12 @@ test('vendeur : les retraits de sa boutique sont relisibles côté serveur, jama
 
 test('image produit : 2 Mo encodés acceptés, au-delà du plafond réponse 413 claire (pas de 500)', { skip }, async () => {
   const a = await vendorWithShop();
-  const put = size => http('PUT', `/api/collections/products/${a.productId}`, { token: a.token,
-    body: { id: a.productId, v: a.shopId, name: 'Sac', price: 5000, img: 'data:image/png;base64,' + 'A'.repeat(size) } });
-  assert.equal((await put(2_700_000)).status, 200);
-  const huge = await put(4_000_000);
+  const put = img => http('PUT', `/api/collections/products/${a.productId}`, { token: a.token,
+    body: { id: a.productId, v: a.shopId, name: 'Sac', price: 5000, img } });
+  // Un vrai PNG (signature valide) de 2 Mo exactement : accepté, puis écrit sur disque.
+  const png2Mo = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(2 * 1024 * 1024 - 8)]);
+  assert.equal((await put('data:image/png;base64,' + png2Mo.toString('base64'))).status, 200);
+  const huge = await put('data:image/png;base64,' + 'A'.repeat(4_000_000));
   assert.equal(huge.status, 413, JSON.stringify(huge.body).slice(0, 200));
   assert.match(huge.body.error, /volumineuses/);
 });

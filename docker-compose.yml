@@ -26,7 +26,9 @@ services:
       APP_DB_USER: ${APP_DB_USER:-oodo_app}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env (16+ characters)}
     # Le compte propriétaire (POSTGRES_USER) applique les migrations, puis crée/actualise le rôle limité de l'application.
-    command: ["sh", "-c", "npm run db:migrate && npm run db:grant-app"]
+    command: ["sh", "-c", "npm run db:migrate && npm run db:grant-app && npm run images:migrate"]
+    volumes:
+      - oodo-uploads:/data/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -60,6 +62,8 @@ services:
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
       TWILIO_FROM: ${TWILIO_FROM:-}
       PG_POOL_MAX: ${PG_POOL_MAX:-20}
+    volumes:
+      - oodo-uploads:/data/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,3 +88,4 @@ services:
 
 volumes:
   oodo-postgres:
+  oodo-uploads:

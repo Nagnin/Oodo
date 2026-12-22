@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 export const TEST_JWT_SECRET = 'e2e-secret-e2e-secret-e2e-secret-123';
 
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 
 // Port libre attribué par le système (et non tiré au hasard : deux fichiers de test en parallèle pouvaient
 // tomber sur le même port et parler au serveur d'un autre test).
@@ -22,7 +24,8 @@ export async function startServer(db, extraEnv = {}) {
       cwd: new URL('..', import.meta.url),
       env: {
         PATH: process.env.PATH, PORT: String(port), NODE_ENV: 'test', JWT_SECRET: TEST_JWT_SECRET,
-        DATABASE_URL: db.connectionString, AUTH_RATE_LIMIT: '1000', ...extraEnv,
+        DATABASE_URL: db.connectionString, AUTH_RATE_LIMIT: '1000',
+        UPLOAD_DIR: path.join(os.tmpdir(), 'oodo-test-uploads'), ...extraEnv,
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
