@@ -41,7 +41,7 @@ async function signUp(role = 'buyer') {
   if (role === 'admin') await db.pool.query(`UPDATE users SET role='admin' WHERE id=$1`, [r.body.user.id]);
   return { phone: p, id: r.body.user.id };
 }
-const auditCount = async () => (await db.pool.query(`SELECT count(*)::int AS n FROM audit_logs WHERE action='auth.reset_sms'`)).rows[0].n;
+const auditCount = async () => (await db.pool.query(`SELECT count(*)::int AS n FROM audit_logs WHERE action='auth.reset_message'`)).rows[0].n;
 // L'envoi se fait après la réponse 202 : on attend que le traitement ait laissé sa trace d'audit.
 async function forgot(p) {
   const before = await auditCount();
@@ -52,10 +52,10 @@ async function forgot(p) {
 const codeFrom = message => message.form.Body.match(/\b([A-Z2-9]{4}-[A-Z2-9]{4})\b/)[1];
 
 test('sans fournisseur SMS : fonction indisponible (501) et non annoncée', { skip }, async () => {
-  assert.deepEqual((await plain.http('GET', '/api/auth/capabilities')).body, { smsReset: false });
+  assert.deepEqual((await plain.http('GET', '/api/auth/capabilities')).body, { smsReset: false, whatsappReset: false });
   const r = await plain.http('POST', '/api/auth/forgot-password', { body: { phone: phone() } });
   assert.equal(r.status, 501);
-  assert.deepEqual((await sms.http('GET', '/api/auth/capabilities')).body, { smsReset: true });
+  assert.deepEqual((await sms.http('GET', '/api/auth/capabilities')).body, { smsReset: true, whatsappReset: false });
 });
 
 test('réinitialisation par SMS : code reçu, mot de passe changé, un seul usage', { skip }, async () => {
@@ -128,6 +128,6 @@ test('échec du fournisseur : réponse identique, code invalidé, aucun SMS', { 
   assert.equal(sent.length, mark);
   const active = await db.pool.query('SELECT count(*)::int AS n FROM password_resets WHERE user_id=$1 AND used_at IS NULL AND superseded_at IS NULL', [user.id]);
   assert.equal(active.rows[0].n, 0, 'aucun code actif ne reste après un envoi raté');
-  const audit = await db.pool.query(`SELECT outcome FROM audit_logs WHERE action='auth.reset_sms' AND resource_id=$1`, [user.id]);
+  const audit = await db.pool.query(`SELECT outcome FROM audit_logs WHERE action='auth.reset_message' AND resource_id=$1`, [user.id]);
   assert.equal(audit.rows[0].outcome, 'error');
 });
