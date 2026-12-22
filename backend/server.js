@@ -96,6 +96,9 @@ const authRateLimit = [
   rateLimit({ ...authLimiterOptions, limit: intEnv('AUTH_RATE_LIMIT_PHONE', 50), keyGenerator: req => `tel|${phoneKey(req)}` }),
 ];
 
+// Acceptation des conditions exigée à l'inscription ; TERMS_VERSION = date de la version des textes légaux acceptée (voir LEGAL.version du frontend).
+const REQUIRE_TERMS = process.env.REQUIRE_TERMS_ACCEPTANCE !== 'false';
+const TERMS_VERSION = process.env.TERMS_VERSION || '2026-12-22';
 const smsProvider = createSmsProvider(); // null = pas de SMS : réinitialisation par un administrateur uniquement
 const SMS_COOLDOWN_SECONDS = intEnv('SMS_RESET_COOLDOWN_SECONDS', 60);
 const SMS_MAX_PER_HOUR = intEnv('SMS_RESET_MAX_PER_HOUR', 5);
@@ -185,9 +188,12 @@ app.get('/api/health/ready', async (_req, res) => {
 
 app.post('/api/auth/register', authRateLimit, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
-  const { name, phone, password, role = 'buyer' } = req.body;
+  const { name, phone, password, role = 'buyer', acceptedTerms } = req.body;
   if (!name?.trim() || !phone?.trim() || !password) {
     return res.status(400).json({ error: 'Nom, téléphone et mot de passe requis' });
+  }
+  if (REQUIRE_TERMS && acceptedTerms !== true) {
+    return res.status(400).json({ error: 'Vous devez accepter les conditions d\'utilisation et la politique de confidentialité' });
   }
   if (password.length < 8) {
     return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères' });
@@ -199,11 +205,11 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
   try {
     const passwordHash = password ? await bcrypt.hash(password, 12) : null;
     const result = await pool.query(
-      `INSERT INTO users (name, phone, password_hash, role)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO users (name, phone, password_hash, role, terms_accepted_at, terms_version)
+       VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (phone) DO NOTHING
        RETURNING id, name, phone, role, created_at`,
-      [name.trim(), phone.trim(), passwordHash, role]
+      [name.trim(), phone.trim(), passwordHash, role, acceptedTerms === true ? new Date() : null, acceptedTerms === true ? TERMS_VERSION : null]
     );
     if (!result.rows[0]) return res.status(409).json({ error: 'Ce téléphone est déjà utilisé' });
     const user = result.rows[0];

@@ -24,7 +24,7 @@ export async function startServer(db, extraEnv = {}) {
       cwd: new URL('..', import.meta.url),
       env: {
         PATH: process.env.PATH, PORT: String(port), NODE_ENV: 'test', JWT_SECRET: TEST_JWT_SECRET,
-        DATABASE_URL: db.connectionString, AUTH_RATE_LIMIT: '1000',
+        DATABASE_URL: db.connectionString, AUTH_RATE_LIMIT: '1000', REQUIRE_TERMS_ACCEPTANCE: 'false',
         UPLOAD_DIR: path.join(os.tmpdir(), 'oodo-test-uploads'), ...extraEnv,
       },
       stdio: ['ignore', 'ignore', 'pipe'],
