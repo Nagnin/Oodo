@@ -8,6 +8,7 @@
     "db:migrate": "node scripts/migrate.js",
     "db:grant-app": "node scripts/grant-app-role.js",
     "images:migrate": "node scripts/migrate-images.js",
+    "monitor": "node scripts/monitor.js",
     "test": "node --test"
   },
   "dependencies": {

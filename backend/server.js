@@ -176,6 +176,13 @@ app.get('/api/health', async (_req, res) => {
   res.json({ status: 'ok', database: await dbReady() ? 'connected' : 'unconfigured' });
 });
 
+// « Prêt à servir » : 503 si la base ne répond pas (utilisé par la surveillance ; /api/health reste un simple signe de vie).
+app.get('/api/health/ready', async (_req, res) => {
+  const started = Date.now();
+  const connected = await dbReady();
+  res.status(connected ? 200 : 503).json({ status: connected ? 'ok' : 'degraded', database: connected ? 'connected' : 'unreachable', latencyMs: Date.now() - started });
+});
+
 app.post('/api/auth/register', authRateLimit, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
   const { name, phone, password, role = 'buyer' } = req.body;
@@ -580,7 +587,18 @@ async function ownedShopIds(userId, db = pool) {
 function logError(context, error) {
   const errorId = randomUUID().slice(0, 8);
   console.error(`[${errorId}] ${context}:`, error);
+  recordErrorEvent({ source: 'server', errorId, message: `${context} : ${error?.message ?? error}`, stack: error?.stack, route: context });
   return errorId;
+}
+
+// Conservation des erreurs pour l'administrateur (30 jours). Ne doit jamais faire échouer la requête en cours.
+function recordErrorEvent({ source, errorId = null, message, stack = null, route = null, userAgent = null }) {
+  if (!pool) return;
+  const cut = (value, max) => (value == null ? null : String(value).slice(0, max));
+  pool.query(
+    'INSERT INTO error_events (source, error_id, message, stack, route, user_agent) VALUES ($1,$2,$3,$4,$5,$6)',
+    [source, cut(errorId, 20), cut(message, 500) || 'erreur inconnue', cut(stack, 3000), cut(route, 200), cut(userAgent, 250)]
+  ).catch(() => {});
 }
 
 const epochMillis = (date) => new Date(date).getTime();
@@ -1972,6 +1990,30 @@ app.put('/api/carts/me', authRequired, async (req, res) => {
   res.json({ items: req.body.items });
 });
 
+// Erreurs JavaScript remontées par les navigateurs (aucune authentification : un visiteur peut tomber sur une erreur).
+// Limitées en nombre et en taille ; la route est nettoyée de ses paramètres.
+const clientErrorLimit = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false,
+  keyGenerator: req => ipKeyGenerator(req.ip), message: { error: 'Trop de rapports' },
+});
+app.post('/api/client-errors', clientErrorLimit, (req, res) => {
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  if (!message) return res.status(400).json({ error: 'Message requis' });
+  const route = typeof req.body?.route === 'string' ? req.body.route.split('?')[0].slice(0, 200) : null;
+  recordErrorEvent({ source: 'client', message, stack: req.body?.stack, route, userAgent: req.headers['user-agent'] });
+  res.status(202).json({ ok: true });
+});
+
+app.get('/api/admin/errors', authRequired, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Accès administrateur requis' });
+  const [events, summary] = await Promise.all([
+    pool.query('SELECT id, created_at, source, error_id, message, stack, route, user_agent FROM error_events ORDER BY created_at DESC LIMIT 100'),
+    pool.query(`SELECT source, count(*)::int AS n FROM error_events WHERE created_at > NOW() - INTERVAL '24 hours' GROUP BY source`),
+  ]);
+  const last24h = Object.fromEntries(summary.rows.map(row => [row.source, row.n]));
+  res.json({ last24h: { server: last24h.server ?? 0, client: last24h.client ?? 0 }, events: events.rows });
+});
+
 // Images téléversées : noms = empreinte du contenu, donc cache longue durée sans risque.
 app.use('/uploads', express.static(UPLOAD_DIR, {
   index: false, dotfiles: 'ignore', immutable: true, maxAge: '365d', fallthrough: false,
@@ -2021,5 +2063,8 @@ app.listen(port, '0.0.0.0', () => {
     const purgeSessions = () => purgeExpiredSessions(pool).catch(error => console.error('Session purge failed:', error));
     purgeSessions();
     setInterval(purgeSessions, 6 * 60 * 60 * 1000).unref();
+    const purgeErrors = () => pool.query(`DELETE FROM error_events WHERE created_at < NOW() - INTERVAL '30 days'`).catch(() => {});
+    purgeErrors();
+    setInterval(purgeErrors, 6 * 60 * 60 * 1000).unref();
   }
 });

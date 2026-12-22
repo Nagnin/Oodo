@@ -32,6 +32,8 @@ TRUST_PROXY_HOPS=2
 | `PASSWORD_RESET_TTL_MINUTES` | validité d'un code de réinitialisation | 30 |
 | `UPLOAD_DIR` | dossier des images téléversées (volume Docker `oodo-uploads`, monté sur `/data/uploads`) | `/data/uploads` en Docker |
 | `BACKUP_INTERVAL_HOURS` / `BACKUP_KEEP_DAYS` / `BACKUP_PATH` | fréquence, durée de conservation, dossier des sauvegardes | 24 / 14 / volume `oodo-backups` |
+| `ALERT_WEBHOOK_URL` / `ALERT_SMS_TO` | où envoyer les alertes de surveillance | – |
+| `MONITOR_INTERVAL_SECONDS` / `MONITOR_DISK_MAX_PERCENT` / `MONITOR_BACKUP_MAX_HOURS` | fréquence, seuil disque, âge maximal de la dernière sauvegarde | 60 / 85 / 50 |
 | `SMS_PROVIDER` | `twilio` (ou `console` en développement) ; vide = pas de SMS | – |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM` | identifiants Twilio (requis si `SMS_PROVIDER=twilio`) | – |
 | `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS` | pool PostgreSQL | 20, 5000, 30000, 30000 |
@@ -113,8 +115,23 @@ docker compose up -d
 ```
 Sur un serveur neuf : `docker compose up -d postgres`, copier le dossier de sauvegarde dans `BACKUP_PATH`, puis les commandes ci-dessus. Le CI exécute chaque fois une sauvegarde, une vérification et une restauration dans de vrais conteneurs.
 
+## 5 quinquies. Surveillance et suivi des erreurs
+**Alertes.** Le service `monitor` vérifie chaque minute : l'API **et la base** (`/api/health/ready`, 503 si la base ne répond pas), le site, la fraîcheur des sauvegardes et l'espace disque. Une panne est annoncée après 2 échecs de suite, avec un message « RÉTABLI » à la reprise et un rappel toutes les 6 h. Canaux (un ou les deux, dans `.env`) :
+
+```
+ALERT_WEBHOOK_URL=https://hooks.slack.com/...     # Slack, Discord, Mattermost… (message JSON {text, content})
+ALERT_SMS_TO=+2250700000000,+2250500000000        # nécessite SMS_PROVIDER (voir plus haut)
+```
+Vérifier la configuration : `docker compose run --rm monitor node scripts/monitor.js --test` (envoie un message d'essai).
+Sans canal configuré, le service écrit les problèmes dans ses logs (`docker compose logs monitor`) mais ne prévient personne.
+
+**Limite à connaître : un service qui tourne sur le serveur ne peut pas vous prévenir que le serveur lui-même est éteint.** Ajoutez une surveillance externe gratuite (UptimeRobot, Better Stack, etc.) qui appelle `https://votre-domaine/api/health/ready` toutes les 5 minutes.
+
+**Erreurs.** Les exceptions du serveur et les erreurs JavaScript des navigateurs sont conservées 30 jours (table `error_events`, sans donnée personnelle, route sans paramètres) et visibles par l'administrateur dans **Administration → Erreurs**. Chaque erreur serveur porte une référence (`errorId`) affichée aussi à l'utilisateur : demandez-la quand quelqu'un signale un problème.
+
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
+- [ ] Alerte d'essai reçue (`monitor --test`) et surveillance externe de `/api/health/ready` en place
 - [ ] Sauvegardes copiées hors du serveur (`BACKUP_PATH` + rsync/rclone) et une restauration essayée au moins une fois
 - [ ] `JWT_SECRET`, `POSTGRES_PASSWORD` et `APP_DB_PASSWORD` forts et différents, `.env` hors dépôt
 - [ ] `TRUST_PROXY_HOPS` réglé selon votre chaîne de proxys

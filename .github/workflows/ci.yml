@@ -84,6 +84,12 @@ jobs:
           docker compose exec -T backup sh /scripts/healthcheck.sh
           latest=$(docker compose exec -T backup sh -c 'ls -d /backups/oodo-* | sort | tail -n 1')
           docker compose exec -T backup sh /scripts/restore.sh "$latest" --yes
+      - name: Le service de surveillance tourne
+        run: |
+          sleep 5
+          docker compose ps --status running --services | grep -qx monitor
+          docker compose logs monitor | grep -q "Surveillance démarrée"
+          curl -fsS http://127.0.0.1:8080/api/health/ready
       - name: Journaux en cas d'échec
         if: failure()
         run: docker compose logs --tail 80
