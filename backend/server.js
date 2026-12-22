@@ -8,6 +8,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { createSmsProvider, toInternational } from './sms/index.js';
+import { createWhatsappProvider } from './sms/whatsapp.js';
 import { UPLOAD_DIR, IMAGE_FIELDS, ImageError, MIME_BY_EXT, externalizeImages } from './storage/images.js';
 import pg from 'pg';
 import bcrypt from 'bcryptjs';
@@ -99,7 +100,8 @@ const authRateLimit = [
 // Acceptation des conditions exigée à l'inscription ; TERMS_VERSION = date de la version des textes légaux acceptée (voir LEGAL.version du frontend).
 const REQUIRE_TERMS = process.env.REQUIRE_TERMS_ACCEPTANCE !== 'false';
 const TERMS_VERSION = process.env.TERMS_VERSION || '2026-12-22';
-const smsProvider = createSmsProvider(); // null = pas de SMS : réinitialisation par un administrateur uniquement
+const smsProvider = createSmsProvider(); // null = pas de SMS
+const whatsappProvider = createWhatsappProvider(); // null = pas de WhatsApp ; sans aucun des deux : réinitialisation par un administrateur uniquement
 const SMS_COOLDOWN_SECONDS = intEnv('SMS_RESET_COOLDOWN_SECONDS', 60);
 const SMS_MAX_PER_HOUR = intEnv('SMS_RESET_MAX_PER_HOUR', 5);
 
@@ -270,46 +272,60 @@ app.post('/api/admin/password-resets', authRequired, async (req, res) => {
   res.status(201).json({ code, expiresAt, validMinutes: RESET_TTL_MINUTES, user: { name: user.name, phone: user.phone } });
 });
 
-// Le frontend n'affiche « Recevoir le code par SMS » que si l'envoi est configuré.
-app.get('/api/auth/capabilities', (_req, res) => res.json({ smsReset: Boolean(smsProvider) }));
+// Le frontend n'affiche les boutons « par SMS » / « par WhatsApp » que si l'envoi est configuré.
+app.get('/api/auth/capabilities', (_req, res) => res.json({ smsReset: Boolean(smsProvider), whatsappReset: Boolean(whatsappProvider) }));
 
-// Réinitialisation par SMS. La réponse est identique que le numéro existe ou non (pas d'énumération de comptes) ;
-// l'envoi se fait après la réponse. Les comptes administrateurs sont exclus : ils passent par un autre administrateur.
-// Délai minimal entre deux envois et plafond horaire par compte : un SMS coûte de l'argent et peut servir à harceler.
+// Réinitialisation par SMS ou WhatsApp (`channel`, SMS par défaut). La réponse est identique que le numéro existe ou non
+// (pas d'énumération de comptes) ; l'envoi se fait après la réponse. Les comptes administrateurs sont exclus : ils passent
+// par un autre administrateur. Délai minimal entre deux envois et plafond horaire par compte, tous canaux confondus :
+// un message coûte de l'argent et peut servir à harceler. Si WhatsApp échoue et que le SMS est disponible, on bascule sur le SMS.
 app.post('/api/auth/forgot-password', authRateLimit, async (req, res) => {
   if (!pool) return res.status(503).json({ error: 'Base de données non configurée' });
-  if (!smsProvider) return res.status(501).json({ error: 'L\'envoi par SMS n\'est pas disponible. Contactez le support.' });
+  const requested = req.body?.channel === 'whatsapp' ? 'whatsapp' : 'sms';
+  if (!smsProvider && !whatsappProvider) return res.status(501).json({ error: 'L\'envoi du code n\'est pas disponible. Contactez le support.' });
+  if ((requested === 'whatsapp' && !whatsappProvider) || (requested === 'sms' && !smsProvider)) {
+    return res.status(501).json({ error: requested === 'whatsapp' ? 'WhatsApp n\'est pas disponible. Choisissez le SMS.' : 'Le SMS n\'est pas disponible. Choisissez WhatsApp.' });
+  }
   const phone = String(req.body?.phone ?? '').trim();
   if (!phone) return res.status(400).json({ error: 'Téléphone requis' });
   res.status(202).json({ ok: true, validMinutes: RESET_TTL_MINUTES });
+  const audit = (user, outcome, details) => auditLog(pool, req, { action: 'auth.reset_message', resource: 'user', resourceId: user?.id, outcome, details: { channel: requested, ...details } });
   try {
     const found = await pool.query('SELECT id, role FROM users WHERE phone=$1', [phone]);
     const user = found.rows[0];
     if (!user || user.role === 'admin') {
-      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user?.id, outcome: 'denied', details: { reason: user ? 'compte administrateur' : 'inconnu' } });
+      await audit(user, 'denied', { reason: user ? 'compte administrateur' : 'inconnu' });
       return;
     }
     const recent = await pool.query(
       `SELECT count(*) FILTER (WHERE created_at > NOW() - make_interval(secs => $2))::int AS cooldown,
               count(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour')::int AS hour
-       FROM password_resets WHERE user_id=$1 AND created_by='sms'`,
+       FROM password_resets WHERE user_id=$1 AND created_by IN ('sms', 'whatsapp')`,
       [user.id, SMS_COOLDOWN_SECONDS]
     );
     if (recent.rows[0].cooldown > 0 || recent.rows[0].hour >= SMS_MAX_PER_HOUR) {
-      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user.id, outcome: 'denied', details: { reason: 'trop fréquent' } });
+      await audit(user, 'denied', { reason: 'trop fréquent' });
       return;
     }
-    const { code } = await issueResetCode(pool, user.id, 'sms');
-    try {
-      await smsProvider.send(toInternational(phone), `Oodo : votre code de réinitialisation est ${code} (valable ${RESET_TTL_MINUTES} min). Ne le partagez avec personne.`);
-      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user.id, details: { provider: smsProvider.name } });
-    } catch (error) {
-      await pool.query('UPDATE password_resets SET superseded_at = NOW() WHERE user_id=$1 AND used_at IS NULL AND superseded_at IS NULL', [user.id]);
-      logError('Envoi du SMS de réinitialisation', error);
-      await auditLog(pool, req, { action: 'auth.reset_sms', resource: 'user', resourceId: user.id, outcome: 'error', details: { provider: smsProvider.name } });
+    const { code } = await issueResetCode(pool, user.id, requested);
+    const to = toInternational(phone);
+    const smsText = `Oodo : votre code de réinitialisation est ${code} (valable ${RESET_TTL_MINUTES} min). Ne le partagez avec personne.`;
+    const attempts = [];
+    if (requested === 'whatsapp') attempts.push(['whatsapp', () => whatsappProvider.sendCode(to, code)]);
+    if (smsProvider) attempts.push(['sms', () => smsProvider.send(to, smsText)]);
+    for (const [channel, send] of attempts) {
+      try {
+        await send();
+        await audit(user, 'ok', { delivered: channel, ...(channel !== requested ? { fallback: true } : {}) });
+        return;
+      } catch (error) {
+        logError(`Envoi du code de réinitialisation (${channel})`, error);
+      }
     }
+    await pool.query('UPDATE password_resets SET superseded_at = NOW() WHERE user_id=$1 AND used_at IS NULL AND superseded_at IS NULL', [user.id]);
+    await audit(user, 'error', {});
   } catch (error) {
-    logError('Réinitialisation par SMS', error);
+    logError('Réinitialisation par message', error);
   }
 });
 

@@ -35,6 +35,7 @@ TRUST_PROXY_HOPS=2
 | `ALERT_WEBHOOK_URL` / `ALERT_SMS_TO` | où envoyer les alertes de surveillance | – |
 | `MONITOR_INTERVAL_SECONDS` / `MONITOR_DISK_MAX_PERCENT` / `MONITOR_BACKUP_MAX_HOURS` | fréquence, seuil disque, âge maximal de la dernière sauvegarde | 60 / 85 / 50 |
 | `REQUIRE_TERMS_ACCEPTANCE` / `TERMS_VERSION` | acceptation des conditions exigée à l'inscription ; version enregistrée | `true` / date des textes |
+| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` | API WhatsApp Business (obligatoires ensemble) ; modèles : `WHATSAPP_CODE_TEMPLATE`, `WHATSAPP_ORDER_TEMPLATE`, langue `WHATSAPP_TEMPLATE_LANG` | – |
 | `SMS_PROVIDER` | `twilio` (ou `console` en développement) ; vide = pas de SMS | – |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM` | identifiants Twilio (requis si `SMS_PROVIDER=twilio`) | – |
 | `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS` | pool PostgreSQL | 20, 5000, 30000, 30000 |
@@ -85,6 +86,22 @@ TWILIO_FROM=+1555...      # numéro Twilio ou identifiant d'expéditeur
 ```
 
 Le bouton « Recevoir le code par SMS » apparaît alors sur la page « Mot de passe oublié ? ». Vérifier chez le fournisseur que l'envoi vers la Côte d'Ivoire (+225) est autorisé et quel expéditeur y est accepté. `SMS_PROVIDER=console` (développement seulement, refusé en production) affiche les SMS dans les logs du serveur. Réglages : `SMS_RESET_COOLDOWN_SECONDS` (60), `SMS_RESET_MAX_PER_HOUR` (5). Surveillez la facture SMS : chaque demande valide en envoie un.
+
+### WhatsApp (optionnel, en plus ou à la place du SMS)
+Le bouton « Recevoir le code par WhatsApp » apparaît dès que WhatsApp est configuré ; si WhatsApp échoue et que le SMS est configuré, le code est envoyé par SMS automatiquement.
+
+1. Créer un compte **Meta Business**, le faire vérifier (documents de l'entreprise : RCCM), puis ajouter **WhatsApp Business Platform** et un numéro dédié (ne servant plus à WhatsApp personnel).
+2. Dans le gestionnaire WhatsApp, créer les modèles de message (langue `fr`) et attendre leur approbation (de quelques minutes à quelques jours) :
+   - `oodo_code`, catégorie **Authentification**, avec le bouton « Copier le code » ;
+   - `oodo_nouvelle_commande`, catégorie **Utilitaire**, corps : `Nouvelle commande {{1}} : {{2}} article(s), total {{3}} FCFA. Ouvrez Oodo pour la préparer.`
+3. Créer un jeton d'accès **permanent** (utilisateur système) et noter l'identifiant du numéro, puis dans `.env` :
+
+```
+WHATSAPP_ACCESS_TOKEN=EAAG...
+WHATSAPP_PHONE_NUMBER_ID=1234567890
+# Facultatif si vous gardez ces noms : WHATSAPP_CODE_TEMPLATE=oodo_code  WHATSAPP_ORDER_TEMPLATE=oodo_nouvelle_commande
+```
+WhatsApp facture les conversations selon leur catégorie et le pays : vérifiez la grille tarifaire de Meta pour la Côte d'Ivoire avant d'ouvrir. Un message refusé (modèle non approuvé, jeton expiré) apparaît dans **Administration → Erreurs**.
 
 ## 5 ter. Images des produits
 Les photos ne sont plus stockées dans la base : elles sont vérifiées (contenu réel JPG/PNG/WebP/GIF, 2 Mo maximum, SVG refusé), écrites dans le volume `oodo-uploads` sous le nom de leur empreinte SHA-256, et la base ne garde que l'URL `/uploads/…`. Les images déjà en base sont déplacées automatiquement par le service `migrate` (`npm run images:migrate`, relançable sans risque).
