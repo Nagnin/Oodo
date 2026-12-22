@@ -34,6 +34,7 @@ TRUST_PROXY_HOPS=2
 | `BACKUP_INTERVAL_HOURS` / `BACKUP_KEEP_DAYS` / `BACKUP_PATH` | fréquence, durée de conservation, dossier des sauvegardes | 24 / 14 / volume `oodo-backups` |
 | `ALERT_WEBHOOK_URL` / `ALERT_SMS_TO` | où envoyer les alertes de surveillance | – |
 | `MONITOR_INTERVAL_SECONDS` / `MONITOR_DISK_MAX_PERCENT` / `MONITOR_BACKUP_MAX_HOURS` | fréquence, seuil disque, âge maximal de la dernière sauvegarde | 60 / 85 / 50 |
+| `REQUIRE_TERMS_ACCEPTANCE` / `TERMS_VERSION` | acceptation des conditions exigée à l'inscription ; version enregistrée | `true` / date des textes |
 | `SMS_PROVIDER` | `twilio` (ou `console` en développement) ; vide = pas de SMS | – |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM` | identifiants Twilio (requis si `SMS_PROVIDER=twilio`) | – |
 | `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS` | pool PostgreSQL | 20, 5000, 30000, 30000 |
@@ -129,8 +130,14 @@ Sans canal configuré, le service écrit les problèmes dans ses logs (`docker c
 
 **Erreurs.** Les exceptions du serveur et les erreurs JavaScript des navigateurs sont conservées 30 jours (table `error_events`, sans donnée personnelle, route sans paramètres) et visibles par l'administrateur dans **Administration → Erreurs**. Chaque erreur serveur porte une référence (`errorId`) affichée aussi à l'utilisateur : demandez-la quand quelqu'un signale un problème.
 
+## 5 sexies. Pages légales et consentement
+Les pages **Conditions d'utilisation** (`#cgu`), **Confidentialité** (`#confidentialite`) et **Retours** (`#retours`) sont des brouillons rédigés pour Oodo, **à faire relire par un juriste ivoirien avant l'ouverture**. Les informations de l'exploitant se renseignent en un seul endroit, l'objet `LEGAL` au début de la section « legal » de `frontend/index.html` : `company`, `address`, `rccm`, `nif`, `email` (et, si besoin, `phone`, `returnDays`, `refundDays`). Tant qu'un champ est vide, les pages l'affichent en jaune et le bandeau « Projet à compléter » reste visible ; il disparaît quand tout est rempli.
+
+À l'inscription, la case « J'accepte les conditions… » est obligatoire ; le serveur refuse l'inscription sinon (`REQUIRE_TERMS_ACCEPTANCE`, vrai par défaut) et enregistre la date et la version acceptées (`users.terms_accepted_at`, `users.terms_version`). Quand vous modifiez sensiblement les textes, mettez à jour `LEGAL.version` / `LEGAL.updated` et `TERMS_VERSION` (même date) : les nouvelles inscriptions enregistreront la nouvelle version. Les comptes créés avant cette fonction n'ont pas de preuve enregistrée.
+
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
+- [ ] Objet `LEGAL` rempli (raison sociale, adresse, RCCM, NIF, e-mail) et pages légales relues par un juriste ; déclaration éventuelle auprès de l'ARTCI vérifiée
 - [ ] Alerte d'essai reçue (`monitor --test`) et surveillance externe de `/api/health/ready` en place
 - [ ] Sauvegardes copiées hors du serveur (`BACKUP_PATH` + rsync/rclone) et une restauration essayée au moins une fois
 - [ ] `JWT_SECRET`, `POSTGRES_PASSWORD` et `APP_DB_PASSWORD` forts et différents, `.env` hors dépôt

@@ -74,7 +74,9 @@ jobs:
       - name: Inscription et connexion via nginx
         run: |
           curl -fsS -X POST http://127.0.0.1:8080/api/auth/register -H 'content-type: application/json' \
-            -d '{"name":"Awa","phone":"+2250700000001","password":"motdepasse1","role":"buyer"}' > /dev/null
+            -d '{"name":"Awa","phone":"+2250700000001","password":"motdepasse1","role":"buyer","acceptedTerms":true}' > /dev/null
+          # Sans acceptation des conditions, l'inscription doit être refusée
+          test "$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8080/api/auth/register -H 'content-type: application/json' -d '{"name":"Kofi","phone":"+2250700000002","password":"motdepasse1","role":"buyer"}')" = 400
           curl -fsS -X POST http://127.0.0.1:8080/api/auth/login -H 'content-type: application/json' \
             -d '{"phone":"+2250700000001","password":"motdepasse1"}' | grep -Eq '"(token|accessToken)"'
       - name: Sauvegarde, vérification et restauration (shell Alpine réel)

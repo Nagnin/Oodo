@@ -1,8 +1,8 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { createTestDatabase, testDatabaseUrl } from '../test-support/db.js';
+import { startServer } from '../test-support/server.js';
 
 const skip = testDatabaseUrl ? false : 'TEST_DATABASE_URL non défini (PostgreSQL requis)';
 const WEBHOOK_SECRET = 'whsec-test';
@@ -23,22 +23,8 @@ async function http(method, path, { token, body, raw } = {}) {
 before(async () => {
   if (skip) return;
   db = await createTestDatabase();
-  const port = 4500 + Math.floor(Math.random() * 400);
-  base = `http://127.0.0.1:${port}`;
-  server = spawn(process.execPath, ['server.js'], {
-    cwd: new URL('..', import.meta.url),
-    env: {
-      PATH: process.env.PATH, PORT: String(port), NODE_ENV: 'test', JWT_SECRET: 'e2e-secret-e2e-secret-e2e-secret-123',
-      DATABASE_URL: db.connectionString,
-      WAVE_API_URL: 'http://127.0.0.1:9/unused', WAVE_API_KEY: 'k', WAVE_WEBHOOK_SECRET: WEBHOOK_SECRET,
-    },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  server.stderr.on('data', d => { if (process.env.E2E_DEBUG) process.stderr.write(d); });
-  for (let i = 0; i < 60; i += 1) {
-    try { if ((await fetch(`${base}/api/health`)).ok) break; } catch { /* démarrage en cours */ }
-    await new Promise(r => setTimeout(r, 250));
-  }
+  server = await startServer(db, { WAVE_API_URL: 'http://127.0.0.1:9/unused', WAVE_API_KEY: 'k', WAVE_WEBHOOK_SECRET: WEBHOOK_SECRET });
+  base = server.base;
   const reg = async (name, role) => {
     const r = await http('POST', '/api/auth/register', { body: { name, phone: `+2250${Math.floor(Math.random() * 1e8)}`, password: 'motdepasse1', role } });
     assert.equal(r.status, 201, JSON.stringify(r.body));
@@ -51,7 +37,7 @@ before(async () => {
 });
 
 after(async () => {
-  if (server) server.kill();
+  if (server) server.stop();
   if (db) await db.drop();
 });
 
