@@ -962,8 +962,8 @@ R['vendeur-boutique']=()=>{const v=vBy(myShop())||{};const isPro=!!v.pro;
   <label class="lab" for="sa">À propos</label><textarea class="inp" id="sa" name="about" ${v.owner?'':'disabled'}>${esc(v.about||'')}</textarea>
   ${v.owner?'<button class="btn" style="margin-top:14px">Enregistrer</button>':'<p class="note" style="margin-top:12px">Boutique de démonstration : connectez-vous avec le compte propriétaire pour modifier la vitrine.</p>'}
  </form>`);}
-R['vendeur-parametres']=()=>{setTimeout(loadOrderAlerts,0);return vWrap('vendeur-parametres','Paramètres',`<div class="panel"><label class="chk"><input type="checkbox" id="orderAlerts" data-order-alerts disabled>Alerte par SMS/WhatsApp à chaque nouvelle commande</label><p class="muted" id="orderAlertsNote" style="margin:6px 0 0">Chargement…</p><label class="chk" style="opacity:.55"><input type="checkbox" disabled>Contact acheteur via WhatsApp (bientôt)</label><label class="chk" style="opacity:.55"><input type="checkbox" disabled>Mode vacances (bientôt)</label></div>`)};
-async function loadOrderAlerts(){const box=$('#orderAlerts'),note=$('#orderAlertsNote');if(!box)return;try{const u=await apiRequest('/auth/me');box.checked=u.notifyOrders!==false;box.disabled=false;note.textContent='Le message contient seulement le numéro, le nombre d\u2019articles et le total : jamais les coordonnées de l\u2019acheteur.'}catch{note.textContent='Impossible de charger ce réglage.'}}
+R['vendeur-parametres']=()=>{setTimeout(loadOrderAlerts,0);return vWrap('vendeur-parametres','Paramètres',`<div class="panel"><label class="chk"><input type="checkbox" id="orderAlerts" data-order-alerts disabled>Alerte par SMS/WhatsApp à chaque nouvelle commande</label><p class="muted" id="orderAlertsNote" style="margin:6px 0 0">Chargement…</p><form data-form="notifemail" style="margin:12px 0"><label class="lab" for="notifEmail">Email pour les alertes de commande (facultatif)</label><input class="inp" id="notifEmail" name="email" type="email" autocomplete="email" placeholder="vous@exemple.com" disabled><button class="btn" style="margin-top:8px" disabled>Enregistrer l'email</button></form><label class="chk" style="opacity:.55"><input type="checkbox" disabled>Contact acheteur via WhatsApp (bientôt)</label><label class="chk" style="opacity:.55"><input type="checkbox" disabled>Mode vacances (bientôt)</label></div>`)};
+async function loadOrderAlerts(){const box=$('#orderAlerts'),note=$('#orderAlertsNote');if(!box)return;try{const u=await apiRequest('/auth/me');box.checked=u.notifyOrders!==false;box.disabled=false;const em=$('#notifEmail');if(em){em.value=u.notificationEmail||'';em.disabled=false;em.form.querySelector('button').disabled=false}note.textContent='Le message contient seulement le numéro, le nombre d\u2019articles et le total : jamais les coordonnées de l\u2019acheteur.'}catch{note.textContent='Impossible de charger ce réglage.'}}
 </script>
 <script>
 'use strict';
@@ -1485,6 +1485,7 @@ if(k==='auth'){
  return;
 }
 if(k==='addr'){S.addrs.push(d);save();toast('Adresse enregistrée');render(1)}
+if(k==='notifemail'){apiRequest('/auth/notifications',{method:'PUT',body:JSON.stringify({email:String(d.email||'').trim()})}).then(r=>toast(r.email?(r.emailAvailable?'Email enregistré':'Email enregistré (envoi d\u2019emails pas encore configuré sur ce site)'):'Email supprimé')).catch(e=>toast(e.message||'Email non enregistré'));return}
 if(k==='prof'){S.user.name=d.nom;S.user.tel=d.tel;save();toast('Profil mis à jour');$('#hd').innerHTML=header(cur)}
 if(k==='contact'||k==='msg'){toast('Message envoyé');f.reset()}
 if(k==='newp'){(async()=>{

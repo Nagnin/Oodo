@@ -13,6 +13,7 @@ COPY sms ./sms
 COPY storage ./storage
 COPY monitoring ./monitoring
 COPY notifications ./notifications
+COPY mail ./mail
 COPY db ./db
 COPY scripts ./scripts
 

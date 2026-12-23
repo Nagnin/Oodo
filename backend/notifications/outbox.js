@@ -1,4 +1,4 @@
-// File d'envoi des notifications (SMS / WhatsApp).
+// File d'envoi des notifications (WhatsApp, SMS, puis email du vendeur s'il l'a renseigné).
 //  - enqueueVendorOrderNotice : appelé DANS la transaction de la commande/du paiement ; protégé par un SAVEPOINT pour
 //    qu'un problème de notification ne fasse jamais échouer une commande ; dédoublonné (une alerte par vente).
 //  - processOutbox : réserve un lot (SKIP LOCKED + bail de 2 min, sûr avec plusieurs instances), envoie, puis marque
@@ -11,7 +11,7 @@ const LEASE = '2 minutes';
 
 // Propriétaire d'une boutique : boutique « typée » (shops.owner_id) ou document de collection (doc->>'owner').
 const OWNER_SQL = `
-  SELECT u.id, u.phone, u.notify_orders
+  SELECT u.id, u.phone, u.notify_orders, u.notification_email
   FROM users u
   WHERE u.id::text = COALESCE(
     (SELECT owner_id::text FROM shops WHERE id = $1),
@@ -30,7 +30,7 @@ export async function enqueueVendorOrderNotice(client, sale, { enabled }) {
     await client.query(
       `INSERT INTO notification_outbox (kind, dedupe_key, user_id, phone, payload)
        VALUES ('order.new', $1, $2, $3, $4) ON CONFLICT (dedupe_key) DO NOTHING`,
-      [`order.new:${sale.saleId}`, owner.id, owner.phone, JSON.stringify({ orderId: sale.orderId, saleId: sale.saleId, itemCount: sale.itemCount, total: sale.total })]
+      [`order.new:${sale.saleId}`, owner.id, owner.phone, JSON.stringify({ orderId: sale.orderId, saleId: sale.saleId, itemCount: sale.itemCount, total: sale.total, email: owner.notification_email || undefined })]
     );
     await client.query('RELEASE SAVEPOINT notify_enqueue');
     return true;
@@ -46,12 +46,14 @@ export function orderNoticeText({ orderId, itemCount, total }) {
   return `Oodo : nouvelle commande ${orderId} (${itemCount} article${itemCount > 1 ? 's' : ''}, ${fcfa(total)} FCFA). Ouvrez Oodo pour la préparer.`;
 }
 
-async function deliver(row, { sms, whatsapp }) {
+async function deliver(row, { sms, whatsapp, mailer }) {
   const to = toInternational(row.phone);
   const p = row.payload;
   const attempts = [];
   if (whatsapp) attempts.push(['whatsapp', () => whatsapp.sendOrderNotice(to, { orderId: p.orderId, itemCount: p.itemCount, total: fcfa(p.total) })]);
   if (sms) attempts.push(['sms', () => sms.send(to, orderNoticeText(p))]);
+  if (mailer && p.email) attempts.push(['email', () => mailer.send(p.email, `Oodo : nouvelle commande ${p.orderId}`, orderNoticeText(p))]);
+  if (!attempts.length) throw Object.assign(new Error('Aucun canal applicable pour ce vendeur (pas d\'email, ni SMS/WhatsApp configuré)'), { noChannel: true });
   let lastError;
   for (const [channel, send] of attempts) {
     try { await send(); return { channel }; } catch (error) { lastError = error; }
@@ -75,7 +77,10 @@ export async function processOutbox(pool, providers, { batch = 20, log = console
       report.sent += 1;
     } catch (error) {
       const message = String(error?.message || error).slice(0, 300);
-      if (row.attempts >= MAX_ATTEMPTS) {
+      if (error?.noChannel) {
+        await pool.query(`UPDATE notification_outbox SET status='failed', last_error=$2 WHERE id=$1`, [row.id, message]);
+        report.failed += 1;
+      } else if (row.attempts >= MAX_ATTEMPTS) {
         await pool.query(`UPDATE notification_outbox SET status='failed', last_error=$2 WHERE id=$1`, [row.id, message]);
         log(`Notification abandonnée après ${row.attempts} essais (${row.kind}, ${row.dedupe_key}) : ${message}`);
         report.failed += 1;

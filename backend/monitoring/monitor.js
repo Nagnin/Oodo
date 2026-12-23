@@ -127,3 +127,11 @@ export function combineNotifiers(notifiers) {
     if (notifiers.length && failed.length === notifiers.length) throw failed[0].reason;
   };
 }
+
+export function emailNotifier(mailer, recipients) {
+  return async text => {
+    const results = await Promise.allSettled(recipients.map(to => mailer.send(to, text.slice(0, 90), text)));
+    const failed = results.filter(r => r.status === 'rejected');
+    if (failed.length === recipients.length) throw new Error(`email : ${failed[0].reason?.message}`);
+  };
+}
