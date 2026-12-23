@@ -167,6 +167,21 @@ Quand une commande est confirmée (paiement à la livraison dès la création, p
 - Le vendeur peut couper les alertes dans Paramètres.
 - `OUTBOX_INTERVAL_MS` (défaut 15000) règle la fréquence du traitement de la file.
 
+## 5 octies. Emails (SMTP)
+
+Le site peut envoyer des emails par n'importe quel service SMTP (SendPulse, Brevo, Mailgun…). Variables du `.env` (jamais dans le code ni sur GitHub) :
+```
+SMTP_HOST=smtp-pulse.com
+SMTP_PORT=587          # 465 = TLS direct, 587 = STARTTLS
+SMTP_USER=...          # identifiant SMTP du service
+SMTP_PASSWORD=...      # mot de passe / clé SMTP : à garder secret, à régénérer s'il a fuité
+SMTP_FROM=Oodo <no-reply@votre-domaine>
+ALERT_EMAIL_TO=vous@exemple.com   # alertes de surveillance (virgules pour plusieurs)
+```
+Sans `SMTP_HOST`, aucun email n'est envoyé. Usages actuels : alertes de surveillance (`ALERT_EMAIL_TO`) et alertes de nouvelle commande aux vendeurs qui ont renseigné leur email (Paramètres vendeur), en dernier recours après WhatsApp et SMS.
+
+**Domaine obligatoire pour de vrais clients** : l'adresse d'expédition doit appartenir à un domaine vérifié chez le fournisseur (SPF/DKIM). Envoyer « de » une adresse Gmail par un service SMTP est refusé ou classé en spam. Pour des essais, vérifiez une adresse seule chez le fournisseur et envoyez-vous les alertes. Essai de la chaîne : `docker compose run --rm monitor node scripts/monitor.js --test`.
+
 ## 6. Liste de contrôle avant ouverture
 - [ ] HTTPS actif, `CORS_ORIGINS` = votre domaine exact
 - [ ] Objet `LEGAL` rempli (raison sociale, adresse, RCCM, NIF, e-mail) et pages légales relues par un juriste ; déclaration éventuelle auprès de l'ARTCI vérifiée
